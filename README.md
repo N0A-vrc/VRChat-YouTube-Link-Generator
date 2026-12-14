@@ -20,9 +20,9 @@ YouTubeの動画ページに追加されるボタン、または拡張機能の�
 
 ## スクリーンショット
 
-<img width="402" height="598" alt="image" src="https://github.com/user-attachments/assets/f6bb68a2-57a6-401d-9988-853162745325" />
+<img width="402" height="598" alt="スクリーンショット 2026-12-14 121648" src="https://github.com/user-attachments/assets/72d02f4a-09e2-4184-b3e7-39876742c50d" />
 
-<img width="1358" height="560" alt="スクリーンショット 2026-12-14 120650" src="https://github.com/user-attachments/assets/07551570-2a02-4a15-95c4-af8327002fb8" />
+<img width="1358" height="560" alt="スクリーンショット 2026-12-14 120650" src="https://github.com/user-attachments/assets/dc8fc10e-e010-4c90-902b-2b0b231a437e" />
 
 ## 動作環境
 
