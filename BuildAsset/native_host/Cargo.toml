@@ -1,0 +1,17 @@
+[package]
+name = "vrc_youtube_linker_host"
+version = "1.0.7"
+edition = "2021"
+
+[[bin]]
+name = "vrc_youtube_host"
+path = "src/main.rs"
+
+[dependencies]
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }

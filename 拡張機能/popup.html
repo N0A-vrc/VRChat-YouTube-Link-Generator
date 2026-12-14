@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VRChat用リンク生成</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="app">
+    <header class="header">
+      <div class="logo">VRC</div>
+      <div class="heading">
+        <h1>VRChat用リンク生成</h1>
+        <p>YouTube動画の直リンクを作成</p>
+      </div>
+      <span class="version">v1.0.0</span>
+    </header>
+
+    <!-- Video URL and generated VRChat URL are intentionally placed first. -->
+    <section class="generate-section">
+      <label for="videoUrl">YouTube動画URL</label>
+      <div class="url-row">
+        <input id="videoUrl" type="url" placeholder="https://www.youtube.com/watch?v=..." spellcheck="false">
+        <button id="currentTabButton" class="button icon-button" title="現在のタブのURLを入力" aria-label="現在のタブのURLを入力">↓</button>
+      </div>
+      <button id="generateButton" class="button primary">直リンクを生成</button>
+      <div id="progress" class="progress hidden" role="status">
+        <span class="spinner"></span>
+        <span id="progressText">処理しています…</span>
+      </div>
+    </section>
+
+    <section class="result-section">
+      <div class="result-title-row">
+        <label for="resultUrl">生成されたVRChat用リンク</label>
+        <span id="resultState" class="muted">未生成</span>
+      </div>
+      <textarea id="resultUrl" rows="4" readonly placeholder="生成したURLがここに表示されます"></textarea>
+      <div id="expiryInfo" class="expiry-info hidden" role="status" aria-live="polite"></div>
+      <button id="copyButton" class="button secondary full" disabled>リンクをコピー</button>
+      <div class="generated-list-section">
+        <div class="generated-list-heading">
+          <h2>生成済みリンク一覧</h2>
+          <span id="generatedLinksCount" class="muted">読み込み中…</span>
+        </div>
+        <div id="generatedLinksList" class="generated-links-list" role="list" aria-live="polite">
+          <p class="generated-links-empty">生成したリンクを読み込んでいます…</p>
+        </div>
+      </div>
+    </section>
+
+    <div id="message" class="message hidden" role="status"></div>
+
+    <div class="engine-actions all-check-actions">
+      <button id="checkButton" class="button secondary">両方の最新版を確認</button>
+    </div>
+    <section class="engine-card">
+      <div class="section-heading">
+        <div>
+          <h2>yt-dlp エンジン</h2>
+          <p>導入状況と最新版を自動確認します（結果は約30分キャッシュ）。生成時の自動更新は行いません</p>
+        </div>
+        <span id="engineBadge" class="badge bad">未確認</span>
+      </div>
+      <div class="version-grid">
+        <div class="version-cell">
+          <span class="muted">インストール済み</span>
+          <strong id="installedVersion">未確認</strong>
+        </div>
+        <div class="version-cell">
+          <span class="muted">GitHub 最新版</span>
+          <strong id="latestVersion">未確認</strong>
+        </div>
+      </div>
+      <div class="engine-actions">
+        <button id="checkYtButton" class="button secondary">更新を確認</button>
+        <button id="updateButton" class="button update-available" disabled hidden>更新する</button>
+      </div>
+    </section>
+
+    <section class="engine-card deno-card">
+      <div class="section-heading">
+        <div>
+          <h2>Deno ランタイム</h2>
+          <p>YouTubeのJavaScript処理に使用します。現在のバージョンと公式最新版を表示します</p>
+        </div>
+        <span id="denoBadge" class="badge bad">未確認</span>
+      </div>
+      <div class="version-grid">
+        <div class="version-cell">
+          <span class="muted">インストール済み</span>
+          <strong id="denoInstalledVersion">未確認</strong>
+        </div>
+        <div class="version-cell">
+          <span class="muted">GitHub 最新版</span>
+          <strong id="denoLatestVersion">未確認</strong>
+        </div>
+      </div>
+      <div class="engine-actions">
+        <button id="checkDenoButton" class="button secondary">更新を確認</button>
+        <button id="denoUpdateButton" class="button update-available" disabled hidden>更新する</button>
+      </div>
+    </section>
+
+    <footer>
+      <p>各ツールの「更新を確認」か「両方の最新版を確認」で公式の更新情報を取得します。生成時に更新確認は行いません</p>
+      <p>直リンクには有効期限があります。時間が経過すると再生成が必要になります</p>
+      <p>公開されている非DRM動画を対象とします。動画側の形式やVRChatのプレイヤーによっては再生できない場合があります</p>
+    </footer>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>
