@@ -121,6 +121,62 @@ Edgeの場合：
 5. `%LOCALAPPDATA%\VRCYoutubeLinker` と入力して実行
 6. 表示されたフォルダーを削除
 
+## 開発者向け：ソースコードからのビルド
+
+本プロジェクトのNative Messaging Hostは、Rustを使用してビルドできます。
+
+### 必要な環境
+
+- Windows 10 / 11（64bit）
+- Rust（stable）
+- Cargo
+- Visual Studio Build Tools（C++ビルドツール・Windows SDKを含む）
+
+### 1. Rustのインストール
+
+Rustがインストールされていない場合は、公式サイトからRustをインストールしてください。
+
+https://www.rust-lang.org/tools/install
+
+### 2. ソースコードの取得
+
+GitHubからソースコードをダウンロードするか、以下のコマンドでリポジトリをクローンしてください。
+
+```powershell
+git clone https://github.com/N0A-vrc/VRChat-YouTube-Link-Generator.git
+```
+
+### 3. ビルド
+
+PowerShellを開き、プロジェクト内のNative Messaging Hostのフォルダーへ移動します。
+
+```powershell
+cd VRChat-YouTube-Link-Generator\BuildAsset\native_host
+```
+
+次のコマンドを実行してください。
+
+```powershell
+cargo build --release
+```
+
+### 4. ビルド結果
+
+ビルドが正常に完了すると、以下の場所に実行ファイルが生成されます。
+
+```text
+BuildAsset/native_host/target/release/vrc_youtube_host.exe
+```
+
+### 補足
+
+- Rustの依存関係はCargoによって自動的に取得されます
+- 初回ビルド時は依存関係のダウンロードに時間がかかる場合があります
+- 本プロジェクトのChrome / Edge拡張機能部分はJavaScriptで構成されており、Rustのビルド対象ではありません
+- GitHubで公開しているソースコードには、ビルド済みEXEは含まれていません
+
+Native Messaging Hostのビルドからインストール・ブラウザーへの登録まで行う場合は、プロジェクトのルートにある `install.bat` を実行してください
+
 ## 注意事項
 
 - 本ソフトウェアは非公式のツールです
