@@ -68,10 +68,7 @@ function Register-NativeMessagingHost {
     Write-Host "  $BrowserName の NativeMessagingHosts キーを確認しています..."
 
     # NativeMessagingHosts キーの存在確認
-    $null = & $script:RegExe query $RegistryBaseKey 2>&1
-    $QueryExitCode = $LASTEXITCODE
-
-    if ($QueryExitCode -ne 0) {
+    if (-not (Test-Path -LiteralPath $RegistryBasePath)) {
         Write-Host "  ${BrowserName}: NativeMessagingHosts キーがないため作成します..." -ForegroundColor Yellow
         Invoke-RegCommand `
             -Arguments @('add', $RegistryBaseKey, '/f') `
@@ -81,10 +78,7 @@ function Register-NativeMessagingHost {
     }
 
     # ホスト名のキーが既にある場合は既定値を更新し、ない場合は新規作成します。
-    $null = & $script:RegExe query $HostRegistryKey 2>&1
-    $HostQueryExitCode = $LASTEXITCODE
-
-    if ($HostQueryExitCode -eq 0) {
+    if (Test-Path -LiteralPath $HostRegistryPath) {
         Write-Host "  ${BrowserName}: 既存のホスト登録を更新します..."
     } else {
         Write-Host "  ${BrowserName}: ホスト登録キーを新規作成します..."
