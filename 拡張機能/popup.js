@@ -1,7 +1,17 @@
 const $ = (id) => document.getElementById(id);
 const LEGACY_SAVED_LINKS_KEY = "vrcGeneratedLinks";
+const HISTORY_ARCHIVE_KEY = "vrcGeneratedLinkArchive";
+const HISTORY_HIDDEN_KEY = "vrcGeneratedLinkHidden";
+const HISTORY_LIMIT_KEY = "vrcGeneratedLinkLimit";
+const HISTORY_LIMITS = [10, 15, 20, 30, 40, 50];
+let currentDirectUrl = "";
+let currentVideoUrl = "";
+let currentExpired = false;
 let expiryTimer = null;
 let generatedLinksTimer = null;
+let historyRefreshTimer = null;
+let activeHistoryCategory = "valid";
+let generatedLinksByCategory = { valid: [], expired: [] };
 const state = {
   busy: false,
   latestChecked: false,
@@ -11,6 +21,199 @@ const state = {
   ytHasVersions: false,
   denoHasVersions: false
 };
+
+const EXTENSION_CHANGELOG_URL = "https://raw.githubusercontent.com/N0A-vrc/VRChat-YouTube-Link-Generator/main/CHANGELOG.md";
+const EXTENSION_BOOTH_URL = "https://n0a-tools.booth.pm/items/9384757";
+let extensionUpdateAvailable = null;
+
+function compareVersions(a, b) {
+  const aa = String(a).split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const bb = String(b).split(".").map((part) => Number.parseInt(part, 10) || 0);
+  for (let i = 0; i < Math.max(aa.length, bb.length); i += 1) {
+    const diff = (aa[i] || 0) - (bb[i] || 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+function extractLatestChangelog(markdown) {
+  const headings = [...markdown.matchAll(/^##\s+\[([^\]]+)\](?:\s+-[^\r\n]*)?\s*$/gm)];
+  if (!headings.length) return null;
+  const first = headings[0];
+  const contentStart = first.index + first[0].length;
+  const contentEnd = headings[1] ? headings[1].index : markdown.length;
+  return { version: first[1].trim(), notes: markdown.slice(contentStart, contentEnd).trim() };
+}
+
+function appendChangelogInline(parent, text) {
+  const tokenPattern = /(\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\*\*.+?\*\*|`[^`]+`|\*[^*]+\*)/g;
+  let lastIndex = 0;
+  for (const match of text.matchAll(tokenPattern)) {
+    if (match.index > lastIndex) parent.append(document.createTextNode(text.slice(lastIndex, match.index)));
+    const token = match[0];
+    if (token.startsWith('**')) {
+      const strong = document.createElement('strong');
+      strong.textContent = token.slice(2, -2);
+      parent.append(strong);
+    } else if (token.startsWith('`')) {
+      const code = document.createElement('code');
+      code.textContent = token.slice(1, -1);
+      parent.append(code);
+    } else if (token.startsWith('*')) {
+      const em = document.createElement('em');
+      em.textContent = token.slice(1, -1);
+      parent.append(em);
+    } else {
+      const linkMatch = token.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
+      if (linkMatch) {
+        const link = document.createElement('a');
+        link.textContent = linkMatch[1];
+        link.href = linkMatch[2];
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        parent.append(link);
+      }
+    }
+    lastIndex = match.index + token.length;
+  }
+  if (lastIndex < text.length) parent.append(document.createTextNode(text.slice(lastIndex)));
+}
+
+function renderChangelogMarkdown(container, markdown, titleText = '') {
+  container.replaceChildren();
+  if (titleText) {
+    const title = document.createElement('strong');
+    title.className = 'changelog-heading';
+    title.textContent = titleText;
+    container.append(title);
+  }
+  let paragraph = [];
+  let list = null;
+  let listType = '';
+  const closeList = () => { list = null; listType = ''; };
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    const p = document.createElement('p');
+    paragraph.forEach((line, index) => {
+      if (index) p.append(document.createElement('br'));
+      appendChangelogInline(p, line);
+    });
+    container.append(p);
+    paragraph = [];
+  };
+  for (const line of String(markdown || '').replace(/\r/g, '').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) { flushParagraph(); closeList(); continue; }
+    const heading = trimmed.match(/^(#{1,6})\s+(.+)$/);
+    if (heading) {
+      flushParagraph(); closeList();
+      const h = document.createElement('h3');
+      h.className = `changelog-md-heading depth-${heading[1].length}`;
+      appendChangelogInline(h, heading[2]);
+      container.append(h);
+      continue;
+    }
+    if (/^(---+|\*\*\*+|___+)$/.test(trimmed)) {
+      flushParagraph(); closeList(); container.append(document.createElement('hr')); continue;
+    }
+    const bullet = trimmed.match(/^[-*+]\s+(.+)$/);
+    const numbered = trimmed.match(/^\d+[.)]\s+(.+)$/);
+    if (bullet || numbered) {
+      flushParagraph();
+      const type = bullet ? 'ul' : 'ol';
+      if (!list || listType !== type) {
+        closeList(); list = document.createElement(type); listType = type;
+        container.append(list);
+      }
+      const li = document.createElement('li');
+      appendChangelogInline(li, (bullet || numbered)[1]);
+      list.append(li);
+      continue;
+    }
+    closeList();
+    paragraph.push(trimmed);
+  }
+  flushParagraph();
+}
+
+function selectUpdateCategory(category) {
+  const showExtension = category === "extension";
+  const toolTab = $("toolUpdateTab");
+  const extensionTab = $("extensionUpdateTab");
+  const toolPanel = $("toolUpdateCategory");
+  const extensionPanel = $("extensionUpdateCategory");
+  toolTab.classList.toggle("active", !showExtension);
+  extensionTab.classList.toggle("active", showExtension);
+  toolTab.setAttribute("aria-selected", String(!showExtension));
+  extensionTab.setAttribute("aria-selected", String(showExtension));
+  toolPanel.hidden = showExtension;
+  extensionPanel.hidden = !showExtension;
+}
+
+$("toolUpdateTab").addEventListener("click", () => selectUpdateCategory("tool"));
+$("extensionUpdateTab").addEventListener("click", () => selectUpdateCategory("extension"));
+
+async function checkExtensionUpdate(showErrors = false) {
+  const button = $("extensionCheckButton");
+  const badge = $("extensionUpdateBadge");
+  const currentVersion = chrome.runtime.getManifest().version;
+  $("extensionCurrentVersion").textContent = `v${currentVersion}`;
+  button.disabled = true;
+  button.textContent = "確認中です...";
+  button.classList.remove("has-update");
+  badge.textContent = "確認中";
+  badge.className = "badge pending";
+  $("extensionLatestVersion").textContent = "取得中...";
+  $("extensionChangelog").classList.add("hidden");
+  $("extensionUpdateNotice").hidden = true;
+  $("extensionBoothButton").hidden = true;
+  try {
+    const response = await fetch(`${EXTENSION_CHANGELOG_URL}?t=${Date.now()}`, { cache: "no-store" });
+    if (!response.ok) throw new Error(`GitHubから更新履歴を取得できませんでした (HTTP ${response.status})`);
+    const markdown = await response.text();
+    const latest = extractLatestChangelog(markdown);
+    if (!latest || !/^\d+(?:\.\d+){1,3}$/.test(latest.version)) throw new Error("CHANGELOG.mdから最新バージョンを読み取れませんでした");
+    $("extensionLatestVersion").textContent = `v${latest.version}`;
+    const versionComparison = compareVersions(latest.version, currentVersion);
+    extensionUpdateAvailable = versionComparison > 0;
+    if (extensionUpdateAvailable) {
+      selectUpdateCategory("extension");
+      badge.textContent = "更新あり";
+      badge.className = "badge pending";
+      button.classList.add("has-update");
+      const panel = $("extensionChangelog");
+      renderChangelogMarkdown(panel, latest.notes || "更新内容の記載はありません", `v${latest.version} の更新内容`);
+      panel.classList.remove("hidden");
+      $("extensionUpdateNotice").hidden = false;
+      $("extensionBoothButton").hidden = false;
+    } else if (versionComparison === 0) {
+      // Keep the currently selected category. When the user manually checks
+      // from the extension tab, the "最新版" result must remain visible there.
+      badge.textContent = "最新版";
+      badge.className = "badge good";
+      button.classList.remove("has-update");
+    } else {
+      // Do not switch to the tool category when GitHub's changelog is behind.
+      badge.textContent = "GitHub側が古い";
+      badge.className = "badge pending";
+      button.classList.remove("has-update");
+    }
+    return { ok: true, updateAvailable: extensionUpdateAvailable, latestVersion: latest.version };
+  } catch (error) {
+    extensionUpdateAvailable = null;
+    $("extensionLatestVersion").textContent = "取得できません";
+    badge.textContent = "確認失敗";
+    badge.className = "badge bad";
+    if (showErrors) showMessage(error.message || "拡張機能の更新確認に失敗しました", "error");
+    return { ok: false, error: error.message };
+  } finally {
+    button.disabled = false;
+    button.textContent = "拡張機能の更新を確認";
+  }
+}
+
+$("extensionCheckButton").addEventListener("click", () => checkExtensionUpdate(true));
+$("extensionBoothButton").addEventListener("click", () => chrome.tabs.create({ url: EXTENSION_BOOTH_URL }));
 
 function refreshUpdateButtons() {
   const configs = [
@@ -65,6 +268,7 @@ function setBusy(value, text = "処理しています…") {
   $("progress").classList.toggle("hidden", !value);
   $("progressText").textContent = text;
   refreshUpdateButtons();
+  updateResultActions();
 }
 
 function setStatusChecking() {
@@ -118,6 +322,30 @@ function showMessage(text, kind = "") {
   el.className = `message ${kind}`.trim();
 }
 
+function updateResultActions() {
+  const actions = $("resultActions");
+  const hasCurrent = Boolean(currentDirectUrl);
+  actions.classList.toggle("hidden", !hasCurrent);
+  $("regenButton").disabled = state.busy || !currentVideoUrl;
+  $("copyButton").classList.toggle("hidden", currentExpired);
+  $("copyButton").disabled = state.busy || !hasCurrent || currentExpired;
+  $("deleteButton").classList.toggle("hidden", !currentExpired);
+  $("deleteButton").disabled = state.busy || !currentExpired;
+}
+
+function getExpiryMs(directUrl) {
+  try {
+    const value = new URL(directUrl).searchParams.get("expire");
+    if (value && /^\d+$/.test(value)) {
+      const seconds = Number(value);
+      if (Number.isSafeInteger(seconds) && seconds > 0) return seconds * 1000;
+    }
+  } catch (_) {
+    // Ignore malformed URLs.
+  }
+  return null;
+}
+
 function showExpiryInfo(directUrl) {
   const panel = $("expiryInfo");
   if (expiryTimer !== null) {
@@ -126,37 +354,18 @@ function showExpiryInfo(directUrl) {
   }
   panel.replaceChildren();
   panel.classList.remove("hidden");
+  const deadline = getExpiryMs(directUrl);
+  currentExpired = Number.isFinite(deadline) && deadline <= Date.now();
 
-  let expirySeconds;
-  try {
-    const value = new URL(directUrl).searchParams.get("expire");
-    if (value && /^\d+$/.test(value)) {
-      const parsed = Number(value);
-      if (Number.isSafeInteger(parsed) && parsed > 0) expirySeconds = parsed;
-    }
-  } catch (_) {
-    // An unparseable URL is handled the same way as a URL without expire.
-  }
-
-  if (expirySeconds === undefined) {
+  if (!Number.isFinite(deadline) || deadline <= 0 || !Number.isFinite(new Date(deadline).getTime())) {
     panel.textContent = "有効期限を取得できませんでした";
-    return;
-  }
-
-  const deadline = expirySeconds * 1000;
-  if (!Number.isSafeInteger(deadline) || !Number.isFinite(new Date(deadline).getTime())) {
-    panel.textContent = "有効期限を取得できませんでした";
+    updateResultActions();
     return;
   }
 
   const parts = new Intl.DateTimeFormat("ja-JP-u-ca-gregory", {
-    timeZone: "Asia/Tokyo",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23"
+    timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23"
   }).formatToParts(new Date(deadline));
   const datePart = (type) => parts.find((part) => part.type === type)?.value || "";
   const expiryLabel = document.createElement("div");
@@ -170,26 +379,28 @@ function showExpiryInfo(directUrl) {
   const updateRemaining = () => {
     const remainingSeconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
     if (remainingSeconds === 0) {
-      remainingLabel.textContent = "残り時間：期限切れ";
+      currentExpired = true;
+      $("resultState").textContent = "期限切れ";
+      remainingLabel.textContent = "有効期限が切れました";
+      updateResultActions();
       if (expiryTimer !== null) {
         clearInterval(expiryTimer);
         expiryTimer = null;
       }
       return;
     }
+    currentExpired = false;
     const remainingMinutes = Math.ceil(remainingSeconds / 60);
     const hours = Math.floor(remainingMinutes / 60);
     const minutes = remainingMinutes % 60;
-    const duration = remainingSeconds < 60
-      ? "1分未満"
-      : hours > 0
-        ? `${hours}時間${minutes > 0 ? `${minutes}分` : ""}`
-        : `${minutes}分`;
+    const duration = remainingSeconds < 60 ? "1分未満" : hours > 0
+      ? `${hours}時間${minutes > 0 ? `${minutes}分` : ""}` : `${minutes}分`;
     remainingLabel.textContent = `残り時間：約${duration}`;
+    updateResultActions();
   };
 
   updateRemaining();
-  if (deadline > Date.now()) expiryTimer = setInterval(updateRemaining, 30_000);
+  if (deadline > Date.now()) expiryTimer = setInterval(updateRemaining, 10_000);
 }
 
 function setEngineStatus(data) {
@@ -289,9 +500,15 @@ function normalizeYoutubeVideoUrl(value) {
   try {
     const url = new URL(value);
     if (!["youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"].includes(url.hostname)) return value;
+    const shortsMatch = url.pathname.match(/^\/shorts\/([A-Za-z0-9_-]+)/);
+    if (shortsMatch && ["youtube.com", "www.youtube.com", "m.youtube.com"].includes(url.hostname)) {
+      return `https://www.youtube.com/shorts/${encodeURIComponent(shortsMatch[1])}`;
+    }
     url.searchParams.delete("list");
     url.searchParams.delete("index");
     url.searchParams.delete("t");
+    url.searchParams.delete("start_radio");
+    url.searchParams.delete("rv");
     return url.href;
   } catch (_) {
     return value;
@@ -410,33 +627,152 @@ async function activeVideoTitle(videoUrl) {
   return videoUrl;
 }
 
-async function migrateLegacySavedLinks() {
-  if (!chrome.storage?.local) return;
-  const legacy = await new Promise((resolve) => {
-    chrome.storage.local.get(LEGACY_SAVED_LINKS_KEY, (data) => {
-      resolve(Array.isArray(data?.[LEGACY_SAVED_LINKS_KEY]) ? data[LEGACY_SAVED_LINKS_KEY] : []);
-    });
-  });
-  if (legacy.length === 0) return;
-  const result = await sendNative({ action: "import_generated_links", generatedLinks: legacy });
-  if (result.ok) {
-    await new Promise((resolve) => chrome.storage.local.remove(LEGACY_SAVED_LINKS_KEY, resolve));
-  }
+function storageGet(keys) {
+  return new Promise((resolve) => chrome.storage.local.get(keys, (data) => resolve(data || {})));
 }
 
-function renderGeneratedLinks(entries) {
+function storageSet(values) {
+  return new Promise((resolve) => chrome.storage.local.set(values, resolve));
+}
+
+function normalizeHistoryEntry(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  const directUrl = entry.directUrl || entry.direct_url || "";
+  try { if (new URL(directUrl).protocol !== "https:") return null; } catch (_) { return null; }
+  const videoUrl = entry.videoUrl || entry.video_url || "";
+  const createdAtMs = Number(entry.createdAtMs || entry.created_at_ms || Date.now());
+  const expiryCandidate = entry.expiresAtMs ?? entry.expires_at_ms ?? getExpiryMs(directUrl);
+  const expiresAtMs = expiryCandidate !== null && expiryCandidate !== undefined && Number.isFinite(Number(expiryCandidate)) && Number(expiryCandidate) > 0 ? Number(expiryCandidate) : null;
+  return {
+    id: entry.id || directUrl,
+    videoUrl,
+    title: String(entry.title || videoUrl || "YouTube動画").slice(0, 500),
+    directUrl,
+    createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : Date.now(),
+    expiresAtMs
+  };
+}
+
+async function getHistorySettings() {
+  const data = await storageGet([HISTORY_LIMIT_KEY, HISTORY_ARCHIVE_KEY, HISTORY_HIDDEN_KEY]);
+  const limit = HISTORY_LIMITS.includes(Number(data[HISTORY_LIMIT_KEY])) ? Number(data[HISTORY_LIMIT_KEY]) : 20;
+  const archive = Array.isArray(data[HISTORY_ARCHIVE_KEY]) ? data[HISTORY_ARCHIVE_KEY] : [];
+  const hidden = Array.isArray(data[HISTORY_HIDDEN_KEY]) ? data[HISTORY_HIDDEN_KEY] : [];
+  return { limit, archive, hidden };
+}
+
+async function saveHistory(entries, hidden) {
+  await storageSet({
+    [HISTORY_ARCHIVE_KEY]: entries,
+    [HISTORY_HIDDEN_KEY]: [...new Set(hidden)].slice(-500)
+  });
+}
+
+async function migrateLegacySavedLinks() {
+  const data = await storageGet(LEGACY_SAVED_LINKS_KEY);
+  const legacy = Array.isArray(data[LEGACY_SAVED_LINKS_KEY]) ? data[LEGACY_SAVED_LINKS_KEY] : [];
+  if (legacy.length === 0) return;
+  const settings = await getHistorySettings();
+  const hidden = new Set(settings.hidden);
+  const byUrl = new Map(settings.archive.map((entry) => [entry.directUrl, entry]));
+  for (const raw of legacy) {
+    const entry = normalizeHistoryEntry(raw);
+    if (entry && !hidden.has(entry.directUrl)) byUrl.set(entry.directUrl, entry);
+  }
+  const merged = [...byUrl.values()].sort((a, b) => b.createdAtMs - a.createdAtMs);
+  const overflow = merged.slice(settings.limit);
+  overflow.forEach((entry) => hidden.add(entry.directUrl));
+  await saveHistory(merged.slice(0, settings.limit), [...hidden]);
+  await new Promise((resolve) => chrome.storage.local.remove(LEGACY_SAVED_LINKS_KEY, resolve));
+}
+
+async function mergeHistoryEntries(incoming) {
+  // TXT is the sole source of truth. Local storage is metadata only and can
+  // enrich matching TXT records, but cannot add or restore missing records.
+  const settings = await getHistorySettings();
+  const metadataByUrl = new Map(settings.archive.map((raw) => {
+    const entry = normalizeHistoryEntry(raw);
+    return entry ? [entry.directUrl, entry] : ["", null];
+  }).filter(([url, entry]) => url && entry));
+  return (Array.isArray(incoming) ? incoming : [])
+    .map((raw) => {
+      const entry = normalizeHistoryEntry(raw);
+      if (!entry) return null;
+      const metadata = metadataByUrl.get(entry.directUrl) || {};
+      return normalizeHistoryEntry({ ...metadata, ...entry,
+        title: entry.title || metadata.title,
+        videoUrl: entry.videoUrl || metadata.videoUrl
+      });
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.createdAtMs - a.createdAtMs)
+    .slice(0, settings.limit);
+}
+
+async function addHistoryEntry(entry) {
+  const normalized = normalizeHistoryEntry(entry);
+  if (!normalized) return;
+  const settings = await getHistorySettings();
+  const hidden = new Set(settings.hidden);
+  hidden.delete(normalized.directUrl);
+  const byUrl = new Map(settings.archive.map((item) => [item.directUrl, item]));
+  byUrl.set(normalized.directUrl, normalized);
+  const sorted = [...byUrl.values()].map(normalizeHistoryEntry).filter(Boolean)
+    .sort((a, b) => b.createdAtMs - a.createdAtMs);
+  const overflow = sorted.slice(settings.limit);
+  overflow.forEach((item) => hidden.add(item.directUrl));
+  await saveHistory(sorted.slice(0, settings.limit), [...hidden]);
+}
+
+async function replaceHistoryEntry(oldDirectUrl, entry) {
+  const normalized = normalizeHistoryEntry(entry);
+  if (!normalized) return;
+  const settings = await getHistorySettings();
+  const hidden = new Set(settings.hidden);
+  const byUrl = new Map();
+  for (const raw of settings.archive) {
+    const current = normalizeHistoryEntry(raw);
+    if (!current || current.directUrl === oldDirectUrl || current.directUrl === normalized.directUrl || hidden.has(current.directUrl)) continue;
+    byUrl.set(current.directUrl, current);
+  }
+  byUrl.set(normalized.directUrl, normalized);
+  if (oldDirectUrl && oldDirectUrl !== normalized.directUrl) hidden.add(oldDirectUrl);
+  hidden.delete(normalized.directUrl);
+  const sorted = [...byUrl.values()].sort((a, b) => b.createdAtMs - a.createdAtMs);
+  const overflow = sorted.slice(settings.limit);
+  overflow.forEach((item) => hidden.add(item.directUrl));
+  await saveHistory(sorted.slice(0, settings.limit), [...hidden]);
+}
+
+function renderGeneratedLinks(validEntries, expiredEntries = []) {
+  generatedLinksByCategory = {
+    valid: (Array.isArray(validEntries) ? validEntries : []).map(normalizeHistoryEntry).filter(Boolean),
+    expired: (Array.isArray(expiredEntries) ? expiredEntries : []).map(normalizeHistoryEntry).filter(Boolean)
+  };
+  renderActiveGeneratedLinks();
+}
+
+function selectHistoryCategory(category) {
+  activeHistoryCategory = category === "expired" ? "expired" : "valid";
+  const showExpired = activeHistoryCategory === "expired";
+  $("validLinksTab").classList.toggle("active", !showExpired);
+  $("expiredLinksTab").classList.toggle("active", showExpired);
+  $("validLinksTab").setAttribute("aria-selected", String(!showExpired));
+  $("expiredLinksTab").setAttribute("aria-selected", String(showExpired));
+  renderActiveGeneratedLinks();
+}
+
+function renderActiveGeneratedLinks() {
   const list = $("generatedLinksList");
   const count = $("generatedLinksCount");
-  const validEntries = (Array.isArray(entries) ? entries : []).filter((entry) => {
-    try { return new URL(entry.directUrl).protocol === "https:"; } catch (_) { return false; }
-  });
+  const validEntries = generatedLinksByCategory[activeHistoryCategory] || [];
 
   list.replaceChildren();
   count.textContent = `${validEntries.length}件`;
   if (validEntries.length === 0) {
     const empty = document.createElement("p");
     empty.className = "generated-links-empty";
-    empty.textContent = "生成したリンクはありません";
+    empty.textContent = activeHistoryCategory === "expired" ? "期限切れのリンクはありません" : "有効なリンクはありません";
     list.appendChild(empty);
     return;
   }
@@ -444,10 +780,14 @@ function renderGeneratedLinks(entries) {
   for (const entry of validEntries) {
     const item = document.createElement("div");
     item.className = "generated-link-item";
+    item.dataset.directUrl = entry.directUrl;
     item.setAttribute("role", "link");
     item.tabIndex = 0;
     item.setAttribute("aria-label", `${entry.title || entry.videoUrl || "YouTube動画"}を開く`);
-    const openVideo = () => chrome.tabs.create({ url: entry.videoUrl });
+    const openVideo = () => {
+      if (entry.videoUrl) chrome.tabs.create({ url: entry.videoUrl });
+    };
+    // The whole history card opens the original YouTube video, except its action buttons.
     item.addEventListener("click", (event) => {
       if (!event.target.closest("button")) openVideo();
     });
@@ -458,28 +798,74 @@ function renderGeneratedLinks(entries) {
       }
     });
 
+    const thumbnail = document.createElement("div");
+    thumbnail.className = "generated-link-thumbnail";
+    const videoId = youtubeVideoId(entry.videoUrl);
+    if (videoId) {
+      const image = document.createElement("img");
+      image.src = `https://i.ytimg.com/vi/${encodeURIComponent(videoId)}/hqdefault.jpg`;
+      image.alt = "YouTube動画のサムネイル";
+      image.loading = "lazy";
+      image.addEventListener("error", () => {
+        image.remove();
+        thumbnail.textContent = "サムネイルなし";
+      }, { once: true });
+      thumbnail.appendChild(image);
+    } else {
+      thumbnail.textContent = "サムネイルなし";
+    }
+
+    const content = document.createElement("div");
+    content.className = "generated-link-content";
+
     const title = document.createElement("span");
     title.className = "generated-link-title";
     title.textContent = entry.title || entry.videoUrl || "YouTube動画";
-    const action = document.createElement("button");
-    action.type = "button";
-    action.className = "generated-link-action";
-    action.textContent = "コピー";
-    action.title = "このリンクをコピー";
-    action.addEventListener("click", async (event) => {
-      event.stopPropagation();
-      const copied = await copyTextAutomatically(entry.directUrl);
-      showMessage(copied ? "履歴のリンクをコピーしました" : "コピーできませんでした", copied ? "success" : "error");
-    });
-    item.append(title, action);
 
+    // The TXT category is authoritative: expired entries are shown only in the expired list.
+    const expired = activeHistoryCategory === "expired";
     const expiry = document.createElement("span");
     expiry.className = "generated-link-expiry";
     if (Number.isFinite(entry.expiresAtMs) && entry.expiresAtMs > 0) {
       expiry.dataset.expiresAt = String(entry.expiresAtMs);
     }
-    item.appendChild(expiry);
 
+    const actions = document.createElement("div");
+    actions.className = "generated-link-actions";
+
+    const regen = document.createElement("button");
+    regen.type = "button";
+    regen.className = "generated-link-action generated-link-regen";
+    regen.textContent = "再生成";
+    regen.title = "この動画のリンクを再生成";
+    regen.disabled = !entry.videoUrl;
+    regen.addEventListener("click", async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (entry.videoUrl) await generateLink(entry.videoUrl, true, entry.directUrl);
+    });
+
+    const copyOrDelete = document.createElement("button");
+    copyOrDelete.type = "button";
+    copyOrDelete.className = expired
+      ? "generated-link-action generated-link-copy danger"
+      : "generated-link-action generated-link-copy";
+    copyOrDelete.textContent = expired ? "リストから削除" : "リンクをコピー";
+    copyOrDelete.title = expired ? "期限切れの履歴をリストから削除" : "このリンクをコピー";
+    copyOrDelete.addEventListener("click", async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (expired) {
+        await removeHistoryEntry(entry.directUrl);
+        showMessage("期限切れの履歴をリストから削除しました", "success");
+      } else {
+        const copied = await copyTextAutomatically(entry.directUrl);
+        showMessage(copied ? "履歴のリンクをコピーしました" : "コピーできませんでした", copied ? "success" : "error");
+      }
+    });
+    actions.append(regen, copyOrDelete);
+
+    content.append(title, expiry);
     if (entry.createdAtMs) {
       const date = new Date(entry.createdAtMs);
       if (Number.isFinite(date.getTime())) {
@@ -488,13 +874,15 @@ function renderGeneratedLinks(entries) {
         timestamp.textContent = new Intl.DateTimeFormat("ja-JP", {
           month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit"
         }).format(date);
-        item.appendChild(timestamp);
+        content.appendChild(timestamp);
       }
     }
+    content.appendChild(actions);
+    item.append(thumbnail, content);
     list.appendChild(item);
   }
   updateGeneratedLinkTimes();
-  if (generatedLinksTimer === null) generatedLinksTimer = setInterval(updateGeneratedLinkTimes, 30_000);
+  if (generatedLinksTimer === null) generatedLinksTimer = setInterval(updateGeneratedLinkTimes, 10_000);
 }
 
 function updateGeneratedLinkTimes() {
@@ -516,86 +904,161 @@ function updateGeneratedLinkTimes() {
     const remaining = remainingSeconds === 0 ? "期限切れ"
       : remainingSeconds < 60 ? "1分未満"
         : hours > 0 ? `${hours}時間${minutes > 0 ? `${minutes}分` : ""}` : `${minutes}分`;
-    element.textContent = `有効期限：${datePart("year")}/${datePart("month")}/${datePart("day")} ${datePart("hour")}:${datePart("minute")}（JST）　残り時間：${remainingSeconds > 0 ? "約" : ""}${remaining}`;
+    element.classList.toggle("expired", remainingSeconds === 0);
+    const remainingText = remainingSeconds === 0
+      ? "有効期限が切れました"
+      : `残り時間：約${remaining}`;
+    element.textContent = `有効期限：${datePart("year")}/${datePart("month")}/${datePart("day")} ${datePart("hour")}:${datePart("minute")}（JST）\n${remainingText}`;
   });
+}
+
+async function removeHistoryEntry(directUrl) {
+  if (!directUrl) return;
+  // Remove the canonical AppData record as well as the extension-side archive.
+  // Keep a hidden marker even when Native Messaging is unavailable so the old
+  // record cannot immediately reappear from a later history refresh.
+  const nativeResult = await sendNative({ action: "delete_generated_link", directUrl });
+  const settings = await getHistorySettings();
+  const wasCurrent = currentDirectUrl === directUrl;
+  const hidden = new Set(settings.hidden);
+  hidden.add(directUrl);
+  const retained = settings.archive.filter((entry) => entry.directUrl !== directUrl);
+  await saveHistory(retained, [...hidden]);
+  if (wasCurrent) clearCurrentResult();
+  await refreshGeneratedLinks();
+  if (wasCurrent) clearCurrentResult();
+  if (!nativeResult?.ok) {
+    showMessage("表示上の履歴は削除しましたが、PC側の履歴ファイルは削除できませんでした。連携プログラムの状態を確認してください", "error");
+  }
+}
+
+function clearCurrentResult() {
+  currentDirectUrl = "";
+  currentVideoUrl = "";
+  currentExpired = false;
+  if (expiryTimer !== null) clearInterval(expiryTimer);
+  expiryTimer = null;
+  $("expiryInfo").replaceChildren();
+  $("expiryInfo").classList.add("hidden");
+  $("resultState").textContent = "未生成";
+  updateResultActions();
 }
 
 async function refreshGeneratedLinks() {
   const result = await sendNative({ action: "list_generated_links" });
-  if (result.ok) {
-    renderGeneratedLinks(result.generatedLinks);
-    return;
+  const nativeEntries = result.ok && Array.isArray(result.generatedLinks) ? result.generatedLinks : [];
+  const nativeExpiredEntries = result.ok && Array.isArray(result.expiredGeneratedLinks) ? result.expiredGeneratedLinks : [];
+  const entries = await mergeHistoryEntries(nativeEntries);
+  const expiredEntries = await mergeHistoryEntries(nativeExpiredEntries);
+  renderGeneratedLinks(entries, expiredEntries);
+  if (!currentDirectUrl && entries.length > 0) {
+    const latest = entries[0];
+    currentDirectUrl = latest.directUrl;
+    currentVideoUrl = latest.videoUrl || "";
+    $("resultState").textContent = "保存済み";
+    showExpiryInfo(currentDirectUrl);
+    if (currentExpired) $("resultState").textContent = "期限切れ";
   }
-  $("generatedLinksCount").textContent = "取得できません";
-  const list = $("generatedLinksList");
-  list.replaceChildren();
-  const error = document.createElement("p");
-  error.className = "generated-links-empty";
-  error.textContent = "保存済みリンクを読み込めませんでした";
-  list.appendChild(error);
+  return entries;
 }
 
-$("generateButton").addEventListener("click", async () => {
-  const url = normalizeYoutubeVideoUrl($("videoUrl").value.trim());
+async function updateHistoryLimit(value) {
+  const limit = Number(value);
+  if (!HISTORY_LIMITS.includes(limit)) return;
+  const settings = await getHistorySettings();
+  const hidden = new Set(settings.hidden);
+  const entries = settings.archive.map(normalizeHistoryEntry).filter(Boolean)
+    .sort((a, b) => b.createdAtMs - a.createdAtMs);
+  entries.slice(limit).forEach((entry) => hidden.add(entry.directUrl));
+  await storageSet({ [HISTORY_LIMIT_KEY]: limit });
+  await saveHistory(entries.slice(0, limit), [...hidden]);
+  $("historyLimitSelect").value = String(limit);
+  await refreshGeneratedLinks();
+  showMessage(`履歴の最大保存数を${limit}件に変更しました`, "success");
+}
+
+async function generateLink(value, force = false, replaceOldDirectUrl = "") {
+  const url = normalizeYoutubeVideoUrl(String(value || "").trim());
   $("videoUrl").value = url;
   if (!url) {
     showMessage("YouTube動画URLを入力してください", "error");
     return;
   }
   setBusy(true, "生成中です...");
-  await migrateLegacySavedLinks();
   showMessage("生成中です。インストール済みのyt-dlpとDenoで動画リンクを取得しています...", "");
-  $("resultUrl").value = "";
-  $("expiryInfo").textContent = "";
-  $("expiryInfo").classList.add("hidden");
-  if (expiryTimer !== null) {
-    clearInterval(expiryTimer);
-    expiryTimer = null;
-  }
-  $("copyButton").disabled = true;
+  clearCurrentResult();
+  currentVideoUrl = url;
   $("resultState").textContent = "生成中です...";
 
   const title = await activeVideoTitle(url);
-  const result = await sendNative({ action: "generate", url, title: title.slice(0, 500) });
+  const result = await sendNative({
+    action: "generate", url, title: title.slice(0, 500), force,
+    ...(replaceOldDirectUrl ? { replaceDirectUrl: replaceOldDirectUrl } : {})
+  });
   setBusy(false);
-  if (result.ok) {
-    $("resultUrl").value = result.directUrl;
+  if (result.ok && result.directUrl) {
+    currentDirectUrl = result.directUrl;
+    currentVideoUrl = url;
+    const generatedEntry = {
+      id: result.directUrl,
+      videoUrl: url,
+      title: title.slice(0, 500),
+      directUrl: result.directUrl,
+      createdAtMs: Date.now(),
+      expiresAtMs: getExpiryMs(result.directUrl)
+    };
+    if (replaceOldDirectUrl) {
+      await replaceHistoryEntry(replaceOldDirectUrl, generatedEntry);
+    } else {
+      await addHistoryEntry(generatedEntry);
+    }
     await refreshGeneratedLinks();
     showExpiryInfo(result.directUrl);
-    $("copyButton").disabled = false;
     const copied = await copyTextAutomatically(result.directUrl);
-    $("resultState").textContent = result.cached ? "キャッシュ再利用" : copied ? "生成完了・自動コピー済み" : "生成完了";
-    // Generation refreshes the locally installed versions. Latest-version
-    // information is checked when the popup opens and cached by the native host.
+    currentExpired = Number.isFinite(getExpiryMs(result.directUrl)) && getExpiryMs(result.directUrl) <= Date.now();
+    $("resultState").textContent = currentExpired ? "期限切れ" : result.cached ? "キャッシュ再利用" : copied ? "生成完了・自動コピー済み" : "生成完了";
+    updateResultActions();
     updateInstalledVersionLabels(result);
-    const copyNote = copied
-      ? "\n生成したリンクをクリップボードに自動コピーしました"
-      : "\n自動コピーできませんでした。下のボタンからコピーしてください";
+    const copyNote = copied ? "\n生成したリンクをクリップボードに自動コピーしました"
+      : "\n自動コピーできませんでした。右側のボタンからコピーしてください";
     showMessage(`${result.cached ? "保存済みリンクを表示しました" : "生成しました！このリンクを動画プレイヤーの「LIVE(AVPro)」で再生してください"}${copyNote}`, "success");
   } else {
+    clearCurrentResult();
     $("resultState").textContent = "生成失敗";
     showMessage(result.error || "リンクの生成に失敗しました", "error");
   }
-});
+}
 
+$("generateButton").addEventListener("click", () => generateLink($("videoUrl").value, false));
+$("regenButton").addEventListener("click", () => generateLink(currentVideoUrl, true));
 $("copyButton").addEventListener("click", async () => {
-  const value = $("resultUrl").value;
-  if (!value) return;
-  try {
-    await navigator.clipboard.writeText(value);
-    showMessage("リンクをクリップボードにコピーしました", "success");
-  } catch {
-    $("resultUrl").focus();
-    $("resultUrl").select();
-    showMessage("自動コピーできませんでした。選択されたURLを手動でコピーしてください");
-  }
+  if (!currentDirectUrl || currentExpired) return;
+  const copied = await copyTextAutomatically(currentDirectUrl);
+  showMessage(copied ? "リンクをクリップボードにコピーしました" : "コピーできませんでした", copied ? "success" : "error");
 });
+$("deleteButton").addEventListener("click", async () => {
+  if (!currentDirectUrl || !currentExpired) return;
+  await removeHistoryEntry(currentDirectUrl);
+  showMessage("期限切れのリンクを削除しました", "success");
+});
+$("historyLimitSelect").addEventListener("change", (event) => updateHistoryLimit(event.target.value));
+$("validLinksTab").addEventListener("click", () => selectHistoryCategory("valid"));
+$("expiredLinksTab").addEventListener("click", () => selectHistoryCategory("expired"));
 
 (async () => {
+  selectUpdateCategory("tool");
   refreshUpdateButtons();
-  await migrateLegacySavedLinks();
+  const settings = await getHistorySettings();
+  $("historyLimitSelect").value = String(settings.limit);
   await refreshGeneratedLinks();
+  if (historyRefreshTimer === null) {
+    historyRefreshTimer = setInterval(() => {
+      refreshGeneratedLinks().catch((error) => console.warn("履歴の定期更新に失敗しました", error));
+    }, 15_000);
+  }
   const url = await getActiveYoutubeUrl();
   if (url) $("videoUrl").value = url;
+  updateResultActions();
   loadStatus(false);
+  checkExtensionUpdate(false);
 })();

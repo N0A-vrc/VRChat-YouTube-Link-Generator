@@ -14,7 +14,7 @@
         <h1>VRChat用リンク生成</h1>
         <p>YouTube動画の直リンクを作成</p>
       </div>
-      <span class="version">v1.0.0</span>
+      <span class="version">v1.0.2</span>
     </header>
 
     <!-- Video URL and generated VRChat URL are intentionally placed first. -->
@@ -33,16 +33,34 @@
 
     <section class="result-section">
       <div class="result-title-row">
-        <label for="resultUrl">生成されたVRChat用リンク</label>
+        <label>生成されたVRChat用リンク</label>
         <span id="resultState" class="muted">未生成</span>
       </div>
-      <textarea id="resultUrl" rows="4" readonly placeholder="生成したURLがここに表示されます"></textarea>
       <div id="expiryInfo" class="expiry-info hidden" role="status" aria-live="polite"></div>
-      <button id="copyButton" class="button secondary full" disabled>リンクをコピー</button>
+      <div id="resultActions" class="result-actions hidden">
+        <button id="regenButton" class="button secondary" disabled>再生成</button>
+        <button id="copyButton" class="button secondary" disabled>リンクをコピー</button>
+        <button id="deleteButton" class="button danger hidden">削除</button>
+      </div>
       <div class="generated-list-section">
         <div class="generated-list-heading">
           <h2>生成済みリンク一覧</h2>
           <span id="generatedLinksCount" class="muted">読み込み中…</span>
+        </div>
+        <div class="history-limit-row">
+          <label for="historyLimitSelect">履歴の最大保存数</label>
+          <select id="historyLimitSelect">
+            <option value="10">10件</option>
+            <option value="15">15件</option>
+            <option value="20" selected>20件</option>
+            <option value="30">30件</option>
+            <option value="40">40件</option>
+            <option value="50">50件</option>
+          </select>
+        </div>
+        <div class="history-category-tabs" role="tablist" aria-label="生成したリンクのカテゴリ">
+          <button id="validLinksTab" class="history-category-tab active" type="button" role="tab" aria-selected="true" aria-controls="generatedLinksList">有効なリンク</button>
+          <button id="expiredLinksTab" class="history-category-tab" type="button" role="tab" aria-selected="false" aria-controls="generatedLinksList">期限切れのリンク</button>
         </div>
         <div id="generatedLinksList" class="generated-links-list" role="list" aria-live="polite">
           <p class="generated-links-empty">生成したリンクを読み込んでいます…</p>
@@ -52,6 +70,12 @@
 
     <div id="message" class="message hidden" role="status"></div>
 
+    <div class="update-category-tabs" role="tablist" aria-label="更新確認のカテゴリ">
+      <button id="toolUpdateTab" class="update-category-tab active" type="button" role="tab" aria-selected="true" aria-controls="toolUpdateCategory">ツールの更新確認</button>
+      <button id="extensionUpdateTab" class="update-category-tab" type="button" role="tab" aria-selected="false" aria-controls="extensionUpdateCategory">拡張機能の更新確認</button>
+    </div>
+
+    <section id="toolUpdateCategory" class="update-category-panel" role="tabpanel" aria-labelledby="toolUpdateTab">
     <div class="engine-actions all-check-actions">
       <button id="checkButton" class="button secondary">両方の最新版を確認</button>
     </div>
@@ -101,6 +125,36 @@
         <button id="checkDenoButton" class="button secondary">更新を確認</button>
         <button id="denoUpdateButton" class="button update-available" disabled hidden>更新する</button>
       </div>
+    </section>
+    </section>
+
+    <section id="extensionUpdateCategory" class="update-category-panel" role="tabpanel" aria-labelledby="extensionUpdateTab" hidden>
+    <section class="engine-card extension-update-card">
+      <div class="section-heading">
+        <div>
+          <h2>拡張機能の更新確認</h2>
+          <p>GitHubのCHANGELOG.mdを確認します</p>
+        </div>
+        <span id="extensionUpdateBadge" class="badge bad">未確認</span>
+      </div>
+      <div class="version-grid extension-version-grid">
+        <div class="version-cell">
+          <span class="muted">現在のバージョン</span>
+          <strong id="extensionCurrentVersion">v1.0.2</strong>
+        </div>
+        <div class="version-cell">
+          <span class="muted">GitHub 最新版</span>
+          <strong id="extensionLatestVersion">未確認</strong>
+        </div>
+      </div>
+      <div id="extensionChangelog" class="extension-changelog hidden"></div>
+      <div id="extensionUpdateNotice" class="extension-update-notice" hidden>拡張機能の更新があります！BOOTHから最新版をダウンロードしてください
+拡張機能は一度削除し、再度拡張機能の最新版を読み込んでください</div>
+      <button id="extensionBoothButton" class="extension-booth-button" hidden>BOOTHから最新版をダウンロード</button>
+      <div class="engine-actions">
+        <button id="extensionCheckButton" class="button secondary update-check-button">拡張機能の更新を確認</button>
+      </div>
+    </section>
     </section>
 
     <footer>

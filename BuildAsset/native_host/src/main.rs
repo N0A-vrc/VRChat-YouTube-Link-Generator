@@ -18,6 +18,7 @@ const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 const APP_DIR_NAME: &str = "VRCYoutubeLinker";
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Request {
     action: String,
     #[serde(default)]
@@ -28,6 +29,10 @@ struct Request {
     force: bool,
     #[serde(default)]
     generated_links: Vec<GeneratedLinkEntry>,
+    #[serde(default)]
+    direct_url: Option<String>,
+    #[serde(default)]
+    replace_direct_url: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -108,6 +113,8 @@ struct HostResponse {
     cached: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     generated_links: Option<Vec<GeneratedLinkEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expired_generated_links: Option<Vec<GeneratedLinkEntry>>,
 }
 
 impl HostResponse {
@@ -128,6 +135,7 @@ impl HostResponse {
             status_is_stale: None,
             cached: None,
             generated_links: None,
+            expired_generated_links: None,
         }
     }
 }
@@ -178,39 +186,118 @@ fn generated_links_path() -> Result<PathBuf, String> {
     Ok(app_dir()?.join("generated-links.txt"))
 }
 
-fn read_generated_links() -> Result<Vec<GeneratedLinkEntry>, String> {
-    let path = generated_links_path()?;
-    match fs::read_to_string(&path) {
+fn expired_generated_links_path() -> Result<PathBuf, String> {
+    Ok(app_dir()?.join("expired-generated-links.txt"))
+}
+
+fn read_link_entries(path: &Path, description: &str) -> Result<Vec<GeneratedLinkEntry>, String> {
+    match fs::read_to_string(path) {
         Ok(contents) if contents.trim().is_empty() => Ok(Vec::new()),
         Ok(contents) => serde_json::from_str(&contents)
-            .map_err(|error| format!("生成リンクのキャッシュファイルを読み取れません: {error}")),
+            .map_err(|error| format!("{description}を読み取れません: {error}")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(format!("生成リンクのキャッシュファイルを開けません: {error}")),
+        Err(error) => Err(format!("{description}を開けません: {error}")),
     }
+}
+
+fn write_link_entries(path: &Path, entries: &[GeneratedLinkEntry], description: &str) -> Result<(), String> {
+    let contents = serde_json::to_string_pretty(entries)
+        .map_err(|error| format!("{description}を作成できません: {error}"))?;
+    fs::write(path, format!("{contents}\n"))
+        .map_err(|error| format!("{description}を保存できません: {error}"))
+}
+
+fn read_generated_links() -> Result<Vec<GeneratedLinkEntry>, String> {
+    read_link_entries(&generated_links_path()?, "有効な生成リンクTXT")
 }
 
 fn write_generated_links(entries: &[GeneratedLinkEntry]) -> Result<(), String> {
-    let path = generated_links_path()?;
-    let contents = serde_json::to_string_pretty(entries)
-        .map_err(|error| format!("生成リンクのキャッシュを作成できません: {error}"))?;
-    fs::write(path, format!("{contents}\n"))
-        .map_err(|error| format!("生成リンクのキャッシュを保存できません: {error}"))
+    write_link_entries(&generated_links_path()?, entries, "有効な生成リンクTXT")
 }
 
-fn purge_expired_links(entries: &mut Vec<GeneratedLinkEntry>) -> bool {
-    let now_ms = unix_now().saturating_mul(1000);
-    let original_len = entries.len();
-    entries.retain(|entry| entry.expires_at_ms.map(|expiry| expiry > now_ms).unwrap_or(true));
-    entries.len() != original_len
+fn read_expired_generated_links() -> Result<Vec<GeneratedLinkEntry>, String> {
+    read_link_entries(&expired_generated_links_path()?, "期限切れ生成リンクTXT")
+}
+
+fn write_expired_generated_links(entries: &[GeneratedLinkEntry]) -> Result<(), String> {
+    write_link_entries(&expired_generated_links_path()?, entries, "期限切れ生成リンクTXT")
+}
+
+fn entry_expiry_ms(entry: &GeneratedLinkEntry) -> Option<u64> {
+    entry.expires_at_ms.or_else(|| direct_url_expiry_ms(&entry.direct_url))
+}
+
+/// Move expired records out of generated-links.txt and into the dedicated
+/// expired-generated-links.txt file. Write the destination first so a failure
+/// cannot lose a record; repeated runs de-duplicate by direct URL.
+fn migrate_expired_generated_links() -> Result<(), String> {
+    let mut active = read_generated_links()?;
+    let mut expired = read_expired_generated_links()?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or_else(|_| unix_now().saturating_mul(1000));
+
+    let mut still_active = Vec::with_capacity(active.len());
+    let mut moved = Vec::new();
+    let mut active_changed = false;
+    for mut entry in active.drain(..) {
+        let expiry = entry_expiry_ms(&entry);
+        if let Some(expiry_ms) = expiry {
+            if entry.expires_at_ms != Some(expiry_ms) {
+                entry.expires_at_ms = Some(expiry_ms);
+                active_changed = true;
+            }
+            if expiry_ms <= now_ms {
+                moved.push(entry);
+                active_changed = true;
+                continue;
+            }
+        }
+        still_active.push(entry);
+    }
+
+    if !moved.is_empty() {
+        for entry in moved {
+            if let Some(existing) = expired.iter_mut().find(|item| item.direct_url == entry.direct_url) {
+                // Prefer the latest TXT metadata without creating duplicates.
+                *existing = entry;
+            } else {
+                expired.push(entry);
+            }
+        }
+        expired.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        write_expired_generated_links(&expired)?;
+    }
+
+    if active_changed {
+        write_generated_links(&still_active)?;
+    }
+    Ok(())
+}
+
+fn delete_generated_link(target: &str) -> Result<(), String> {
+    if target.trim().is_empty() || target.len() > 8192 {
+        return Err("削除対象のリンクが正しくありません".to_string());
+    }
+    let mut active = read_generated_links()?;
+    let mut expired = read_expired_generated_links()?;
+    let active_before = active.len();
+    let expired_before = expired.len();
+    active.retain(|entry| entry.direct_url != target);
+    expired.retain(|entry| entry.direct_url != target);
+    if active.len() != active_before {
+        write_generated_links(&active)?;
+    }
+    if expired.len() != expired_before {
+        write_expired_generated_links(&expired)?;
+    }
+    Ok(())
 }
 
 fn read_unexpired_links() -> Result<Vec<GeneratedLinkEntry>, String> {
-    let path = generated_links_path()?;
-    let mut entries = read_generated_links()?;
-    if purge_expired_links(&mut entries) || !path.exists() {
-        write_generated_links(&entries)?;
-    }
-    Ok(entries)
+    // Expired entries are moved to a separate TXT before requests are handled.
+    read_generated_links()
 }
 
 fn youtube_video_id(value: &str) -> Option<String> {
@@ -234,10 +321,30 @@ fn youtube_video_id(value: &str) -> Option<String> {
 
 fn find_cached_link(video_url: &str, entries: &[GeneratedLinkEntry]) -> Option<GeneratedLinkEntry> {
     let id = youtube_video_id(video_url)?;
+    let now_ms = unix_now().saturating_mul(1000);
     entries.iter()
+        .filter(|entry| entry.expires_at_ms.map(|expiry| expiry > now_ms).unwrap_or(true))
         .filter(|entry| youtube_video_id(&entry.video_url).as_deref() == Some(id.as_str()))
         .max_by_key(|entry| entry.created_at_ms)
         .cloned()
+}
+
+fn update_cached_link_metadata(video_url: &str, title: &str, direct_url: &str) -> Result<(), String> {
+    let mut entries = read_generated_links()?;
+    if let Some(entry) = entries.iter_mut().find(|entry| entry.direct_url == direct_url) {
+        // A cached direct URL may be reused from a Shorts page even when the
+        // older record was originally saved as /watch?v=. Refresh its source
+        // URL and title so generated-links.txt keeps the latest video metadata.
+        entry.video_url = video_url.to_string();
+        if !title.trim().is_empty() {
+            entry.title = title.chars().take(500).collect();
+        }
+        if entry.id.is_empty() {
+            entry.id = format!("{}-{}", youtube_video_id(video_url).unwrap_or_default(), entry.created_at_ms);
+        }
+        write_generated_links(&entries)?;
+    }
+    Ok(())
 }
 
 fn direct_url_expiry_ms(direct_url: &str) -> Option<u64> {
@@ -252,12 +359,24 @@ fn default_video_title(video_url: &str) -> String {
     youtube_video_id(video_url).unwrap_or_else(|| video_url.to_string())
 }
 
-fn save_generated_link(video_url: &str, title: &str, direct_url: &str) -> Result<GeneratedLinkEntry, String> {
-    let mut entries = read_unexpired_links()?;
+fn save_generated_link(video_url: &str, title: &str, direct_url: &str, replace_direct_url: Option<&str>) -> Result<GeneratedLinkEntry, String> {
+    let mut entries = read_generated_links()?;
+    let mut expired_entries = read_expired_generated_links()?;
     let created_at_ms = SystemTime::now().duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
         .unwrap_or_else(|_| unix_now().saturating_mul(1000));
-    entries.retain(|entry| entry.direct_url != direct_url);
+    entries.retain(|entry| {
+        entry.direct_url != direct_url
+            && replace_direct_url.map(|old_url| entry.direct_url != old_url).unwrap_or(true)
+    });
+    let expired_before = expired_entries.len();
+    expired_entries.retain(|entry| {
+        entry.direct_url != direct_url
+            && replace_direct_url.map(|old_url| entry.direct_url != old_url).unwrap_or(true)
+    });
+    if expired_entries.len() != expired_before {
+        write_expired_generated_links(&expired_entries)?;
+    }
     let entry = GeneratedLinkEntry {
         id: format!("{}-{created_at_ms}", youtube_video_id(video_url).unwrap_or_default()),
         video_url: video_url.to_string(),
@@ -278,7 +397,8 @@ fn import_generated_links(imported: Vec<GeneratedLinkEntry>) -> Result<usize, St
     for mut entry in imported {
         let Ok(video_url) = validate_youtube_url(&entry.video_url) else { continue; };
         let Ok(direct_url) = Url::parse(&entry.direct_url) else { continue; };
-        if direct_url.scheme() != "https" || entry.expires_at_ms.map(|expiry| expiry <= now_ms).unwrap_or(false) {
+        let expiry = entry.expires_at_ms.or_else(|| direct_url_expiry_ms(&entry.direct_url));
+        if direct_url.scheme() != "https" || expiry.map(|value| value <= now_ms).unwrap_or(false) {
             continue;
         }
         if entries.iter().any(|existing| existing.direct_url == entry.direct_url) {
@@ -289,9 +409,7 @@ fn import_generated_links(imported: Vec<GeneratedLinkEntry>) -> Result<usize, St
         if entry.title.trim().is_empty() {
             entry.title = default_video_title(&entry.video_url);
         }
-        if entry.expires_at_ms.is_none() {
-            entry.expires_at_ms = direct_url_expiry_ms(&entry.direct_url);
-        }
+        entry.expires_at_ms = expiry;
         if entry.created_at_ms == 0 {
             entry.created_at_ms = now_ms;
         }
@@ -539,6 +657,7 @@ fn status_from_cache(
         status_is_stale: Some(is_stale),
         cached: None,
         generated_links: None,
+        expired_generated_links: None,
     })
 }
 
@@ -1092,11 +1211,86 @@ fn extract_direct_url(url: &str, deno_path: &Path) -> Result<String, String> {
     Ok(direct.to_string())
 }
 
+fn is_shorts_url(url: &str) -> bool {
+    Url::parse(url)
+        .ok()
+        .map(|parsed| parsed.path().starts_with("/shorts/"))
+        .unwrap_or(false)
+}
+
+fn extract_video_title(url: &str, deno_path: &Path) -> Option<String> {
+    let executable = yt_dlp_path().ok()?;
+    let mut search_paths = vec![app_dir().ok()?];
+    if let Some(existing_path) = env::var_os("PATH") {
+        search_paths.extend(env::split_paths(&existing_path));
+    }
+    let combined_path = env::join_paths(search_paths).ok()?;
+
+    // Ask yt-dlp for metadata for this exact URL. Browser tab titles and
+    // Shorts DOM labels can briefly belong to the previously active Reel.
+    let output = Command::new(executable)
+        .args([
+            "--no-playlist",
+            "--no-progress",
+            "--no-warnings",
+            "--encoding",
+            "utf-8",
+            "--js-runtimes",
+            "deno",
+            "--get-title",
+            url,
+        ])
+        .env("PATH", combined_path)
+        .env("DENO_INSTALL_ROOT", deno_path.parent().unwrap_or_else(|| Path::new(".")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let title = stdout
+        .lines()
+        .map(|line| line.trim().trim_start_matches('\u{feff}'))
+        .find(|line| !line.is_empty() && !line.starts_with("WARNING:"))?;
+    let normalized: String = title.chars().take(500).collect();
+    if normalized.trim().is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn resolve_video_title(url: &str, requested_title: Option<&str>, deno_path: &Path) -> String {
+    if let Some(title) = extract_video_title(url, deno_path) {
+        return title;
+    }
+
+    // On Shorts, a stale tab/document title is worse than showing the video ID.
+    // Only use the browser-provided fallback for non-Shorts URLs.
+    if !is_shorts_url(url) {
+        if let Some(title) = requested_title.map(str::trim).filter(|value| !value.is_empty()) {
+            return title.chars().take(500).collect();
+        }
+    }
+    default_video_title(url)
+}
+
 fn handle(request: Request) -> HostResponse {
+    if matches!(request.action.as_str(), "list_generated_links" | "delete_generated_link" | "import_generated_links" | "generate") {
+        if let Err(error) = migrate_expired_generated_links() {
+            return HostResponse::error(error);
+        }
+    }
     let result: Result<HostResponse, String> = match request.action.as_str() {
         "check_updates" => get_status(),
         "list_generated_links" => (|| {
-            let entries = read_unexpired_links()?;
+            let entries = read_generated_links()?;
+            let expired_entries = read_expired_generated_links()?;
             Ok(HostResponse {
                 ok: true,
                 error: None,
@@ -1113,6 +1307,19 @@ fn handle(request: Request) -> HostResponse {
                 status_is_stale: None,
                 cached: None,
                 generated_links: Some(entries),
+                expired_generated_links: Some(expired_entries),
+            })
+        })(),
+        "delete_generated_link" => (|| {
+            let target = request.direct_url.as_deref().ok_or_else(|| "削除対象のリンクが指定されていません".to_string())?;
+            delete_generated_link(target)?;
+            Ok(HostResponse {
+                ok: true, error: None, installed_version: None, latest_version: None,
+                update_available: None, updated: None, direct_url: None,
+                deno_installed_version: None, deno_latest_version: None,
+                deno_update_available: None, deno_updated: None, status_message: None,
+                status_is_stale: None, cached: None, generated_links: None,
+                expired_generated_links: None,
             })
         })(),
         "import_generated_links" => (|| {
@@ -1133,6 +1340,7 @@ fn handle(request: Request) -> HostResponse {
                 status_is_stale: None,
                 cached: None,
                 generated_links: None,
+                expired_generated_links: None,
             })
         })(),
         "update" => (|| {
@@ -1155,6 +1363,7 @@ fn handle(request: Request) -> HostResponse {
             status_is_stale: None,
             cached: None,
             generated_links: None,
+                expired_generated_links: None,
             })
         })(),
         "update_deno" => (|| {
@@ -1176,6 +1385,7 @@ fn handle(request: Request) -> HostResponse {
             status_is_stale: None,
             cached: None,
             generated_links: None,
+                expired_generated_links: None,
             })
         })(),
         "generate" => (|| {
@@ -1184,6 +1394,9 @@ fn handle(request: Request) -> HostResponse {
             if !request.force {
                 let entries = read_unexpired_links()?;
                 if let Some(cached) = find_cached_link(&input, &entries) {
+                    let deno_path = app_dir()?.join("deno.exe");
+                    let cached_title = resolve_video_title(&input, request.title.as_deref(), &deno_path);
+                    update_cached_link_metadata(&input, &cached_title, &cached.direct_url)?;
                     return Ok(HostResponse {
                         ok: true,
                         error: None,
@@ -1200,6 +1413,7 @@ fn handle(request: Request) -> HostResponse {
                         status_is_stale: None,
                         cached: Some(true),
                         generated_links: None,
+                        expired_generated_links: None,
                     });
                 }
             }
@@ -1225,10 +1439,13 @@ fn handle(request: Request) -> HostResponse {
             }
 
             let direct_url = extract_direct_url(&input, &deno_path)?;
-            let title = request.title.as_deref().map(str::trim).filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "");
-            let title = if title.is_empty() { default_video_title(&input) } else { title.to_string() };
-            save_generated_link(&input, &title, &direct_url)?;
+            let title = resolve_video_title(&input, request.title.as_deref(), &deno_path);
+            if let Some(old_url) = request.replace_direct_url.as_deref() {
+                if old_url.trim().is_empty() || old_url.len() > 8192 {
+                    return Err("置き換え対象のリンクが正しくありません".to_string());
+                }
+            }
+            save_generated_link(&input, &title, &direct_url, request.replace_direct_url.as_deref())?;
             Ok(HostResponse {
                 ok: true,
                 error: None,
@@ -1245,6 +1462,7 @@ fn handle(request: Request) -> HostResponse {
                 status_is_stale: None,
                 cached: Some(false),
                 generated_links: None,
+                expired_generated_links: None,
             })
         })(),
         _ => Err("未対応の操作です。拡張機能を更新してください。".to_string()),

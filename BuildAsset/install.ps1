@@ -124,14 +124,20 @@ if (Test-Path -LiteralPath $IdFile -PathType Leaf) {
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-if (Test-Path -LiteralPath $BundledExe -PathType Leaf) {
-    Write-Host '[1/3] 同梱済み Native Messaging Host を使用します...' -ForegroundColor Yellow
-} else {
+$NativeSource = Join-Path $NativeProject 'src\main.rs'
+$NeedsNativeBuild = -not (Test-Path -LiteralPath $BundledExe -PathType Leaf)
+if (-not $NeedsNativeBuild -and (Test-Path -LiteralPath $NativeSource -PathType Leaf)) {
+    $SourceTime = (Get-Item -LiteralPath $NativeSource).LastWriteTimeUtc
+    $BinaryTime = (Get-Item -LiteralPath $BundledExe).LastWriteTimeUtc
+    $NeedsNativeBuild = $SourceTime -gt $BinaryTime
+}
+
+if ($NeedsNativeBuild) {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        throw 'ビルド済みEXEが見つからず、Rust/Cargoも見つかりません。BuildAsset\native_host\target\release\vrc_youtube_host.exe を含む配布ZIPを使用してください。'
+        throw 'Native Messaging Hostのソースが更新されています。Rust/Cargoをインストールしてから再実行してください。BuildAsset\native_host で cargo build --release を実行する方法でもビルドできます。'
     }
 
-    Write-Host '[1/3] Native Messaging Host をビルドしています...' -ForegroundColor Yellow
+    Write-Host '[1/3] 更新された Native Messaging Host をビルドしています...' -ForegroundColor Yellow
     Push-Location $NativeProject
     try {
         cargo build --release
@@ -141,6 +147,8 @@ if (Test-Path -LiteralPath $BundledExe -PathType Leaf) {
     } finally {
         Pop-Location
     }
+} else {
+    Write-Host '[1/3] 同梱済み Native Messaging Host を使用します...' -ForegroundColor Yellow
 }
 
 if (-not (Test-Path -LiteralPath $BundledExe -PathType Leaf)) {

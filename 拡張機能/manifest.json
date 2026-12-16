@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "VRChat YouTube Direct Link Generator",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "YouTube動画とShortsのVRChat向け直リンクを生成し、動画下またはShortsの操作列から利用できます",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxI0XhWbBbUPrQ2LRVUoqSuFcr/LRjYvlYcPWLrlm2PQzpDIqzysNbrJXv6J68px4vK/Xaj28ousIto+IDD/HTkiNt2/L0Bg8TNENYZfFhXiS5QmOSWdUUtIjWzFy2EhDpr0CZW+j2jDuSGBCo6nMgwhRatbpOwXrqKg4pLfVFGlYEG4tGppQXTUIcFtV4C3sYPJI6KygemrmDdNmmNk2o7WGniOa/0J6i+3bjfdVhZKgaY+xyJdqzk/HtTbPzDXqqLCvNeXRHOW24ml2UkScn7VpKKOveQ7IkOk6rD6+IUGZe2sceYPyI114PZqWM2seYDp8E1c/RSCG23DxT1y8VQIDAQAB",
   "permissions": [
@@ -17,7 +17,8 @@
     "https://m.youtube.com/*",
     "https://youtu.be/*",
     "https://youtube-nocookie.com/*",
-    "https://www.youtube-nocookie.com/*"
+    "https://www.youtube-nocookie.com/*",
+    "https://raw.githubusercontent.com/*"
   ],
   "action": {
     "default_popup": "popup.html",

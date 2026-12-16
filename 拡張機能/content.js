@@ -5,6 +5,10 @@
   const NATIVE_MESSAGE_TYPE = "VRC_YT_NATIVE";
   const NATIVE_ACTION = "generate";
   const LEGACY_SAVED_LINKS_KEY = "vrcGeneratedLinks";
+  const HISTORY_ARCHIVE_KEY = "vrcGeneratedLinkArchive";
+  const HISTORY_HIDDEN_KEY = "vrcGeneratedLinkHidden";
+  const HISTORY_LIMIT_KEY = "vrcGeneratedLinkLimit";
+  const HISTORY_LIMITS = [10, 15, 20, 30, 40, 50];
 
   let host = null;
   let ui = null;
@@ -12,6 +16,7 @@
   let activeVideoUrl = "";
   let expiryTimer = null;
   let savedLinksTimer = null;
+  let savedLinksCategory = "valid";
   let generationState = {
     busy: false,
     resultUrl: "",
@@ -34,6 +39,9 @@
     stale: false,
     checked: false,
     setupRunning: false,
+    extensionChecking: false,
+    extensionChecked: false,
+    extensionUpdateAvailable: null,
     message: "導入状況と最新版を自動確認します...",
     messageKind: "info"
   };
@@ -43,11 +51,13 @@
       const current = new URL(location.href);
       if (!(["youtube.com", "www.youtube.com", "m.youtube.com"].includes(current.hostname))) return "";
       const shortsMatch = current.pathname.match(/^\/shorts\/([A-Za-z0-9_-]+)/);
-      if (shortsMatch) return `https://www.youtube.com/watch?v=${encodeURIComponent(shortsMatch[1])}`;
+      if (shortsMatch) return `https://www.youtube.com/shorts/${encodeURIComponent(shortsMatch[1])}`;
       if (current.pathname !== "/watch" || !current.searchParams.get("v")) return "";
       current.searchParams.delete("list");
       current.searchParams.delete("index");
       current.searchParams.delete("t");
+      current.searchParams.delete("start_radio");
+      current.searchParams.delete("rv");
       return current.href;
     } catch (_) {
       return "";
@@ -87,13 +97,16 @@
   function renderState() {
     if (!ui) return;
     ui.videoUrl.value = generationState.videoUrl || currentVideoUrl();
-    ui.resultUrl.value = generationState.resultUrl;
+    ui.resultUrl.value = generationState.resultUrl || "";
     renderExpiryInfo();
     ui.status.textContent = generationState.status;
     ui.status.dataset.kind = generationState.kind;
     ui.detail.textContent = generationState.detail;
     ui.copyButton.hidden = !generationState.resultUrl;
-    ui.resultUrl.placeholder = generationState.busy ? "生成中です..." : "生成されたリンクがここに表示されます";
+    const expired = Boolean(generationState.expirySeconds && generationState.expirySeconds * 1000 <= Date.now());
+    ui.copyButton.textContent = expired ? "削除" : "リンクをコピー";
+    ui.copyButton.classList.toggle("danger", expired);
+    ui.resultUrl.hidden = !generationState.resultUrl;
     ui.regenerateButton.disabled = generationState.busy;
     ui.triggerButton.setAttribute("aria-busy", generationState.busy ? "true" : "false");
     ui.triggerButton.classList.toggle("is-busy", generationState.busy);
@@ -152,9 +165,12 @@
       const minutes = totalMinutes % 60;
       remaining = hours > 0 ? `${hours}時間${minutes > 0 ? `${minutes}分` : ""}` : `${minutes}分`;
     }
+    const remainingText = remainingSeconds === 0
+      ? "有効期限が切れました"
+      : `残り時間：約${remaining}`;
     panel.textContent = [
       `有効期限：${datePart("year")}/${datePart("month")}/${datePart("day")} ${datePart("hour")}:${datePart("minute")}（JST）`,
-      `（${remainingSeconds > 0 ? "約" : ""}${remaining}有効）`,
+      remainingText,
       "YouTube側の仕様により、表示時刻より早く再生できなくなる場合があります。"
     ].join("\n");
   }
@@ -165,6 +181,7 @@
     if (generationState.expirySeconds && generationState.expirySeconds * 1000 > Date.now()) {
       expiryTimer = setInterval(() => {
         renderExpiryInfo();
+        renderState();
         if (generationState.expirySeconds * 1000 <= Date.now()) {
           clearInterval(expiryTimer);
           expiryTimer = null;
@@ -215,6 +232,45 @@
       });
     });
     if (legacy.length === 0) return;
+
+    // Keep legacy records in extension storage before Native Messaging imports
+    // them, because the host only imports unexpired URLs.
+    const stored = await new Promise((resolve) => {
+      chrome.storage.local.get([HISTORY_ARCHIVE_KEY, HISTORY_HIDDEN_KEY, HISTORY_LIMIT_KEY], resolve);
+    });
+    const limitValue = Number(stored?.[HISTORY_LIMIT_KEY]);
+    const limit = HISTORY_LIMITS.includes(limitValue) ? limitValue : 20;
+    const hidden = new Set(Array.isArray(stored?.[HISTORY_HIDDEN_KEY]) ? stored[HISTORY_HIDDEN_KEY] : []);
+    const byUrl = new Map();
+    for (const item of Array.isArray(stored?.[HISTORY_ARCHIVE_KEY]) ? stored[HISTORY_ARCHIVE_KEY] : []) {
+      if (item?.directUrl && !hidden.has(item.directUrl)) byUrl.set(item.directUrl, item);
+    }
+    for (const raw of legacy) {
+      const directUrl = raw?.directUrl || raw?.direct_url || "";
+      try { if (new URL(directUrl).protocol !== "https:") continue; } catch (_) { continue; }
+      if (hidden.has(directUrl)) continue;
+      let expiresAtMs = raw?.expiresAtMs ?? raw?.expires_at_ms ?? null;
+      if (expiresAtMs === null || expiresAtMs === undefined || !Number.isFinite(Number(expiresAtMs)) || Number(expiresAtMs) <= 0) {
+        const expiry = new URL(directUrl).searchParams.get("expire");
+        expiresAtMs = expiry && /^\d+$/.test(expiry) ? Number(expiry) * 1000 : null;
+      }
+      const videoUrl = raw?.videoUrl || raw?.video_url || "";
+      byUrl.set(directUrl, {
+        id: raw?.id || directUrl,
+        videoUrl,
+        title: String(raw?.title || videoUrl || "YouTube動画").slice(0, 500),
+        directUrl,
+        createdAtMs: Number(raw?.createdAtMs || raw?.created_at_ms || Date.now()),
+        expiresAtMs
+      });
+    }
+    const merged = [...byUrl.values()].sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0));
+    merged.slice(limit).forEach((item) => hidden.add(item.directUrl));
+    await new Promise((resolve) => chrome.storage.local.set({
+      [HISTORY_ARCHIVE_KEY]: merged.slice(0, limit),
+      [HISTORY_HIDDEN_KEY]: [...hidden].slice(-500)
+    }, resolve));
+
     const result = await sendNativeRequest({ action: "import_generated_links", generatedLinks: legacy });
     if (result.ok) {
       await new Promise((resolve) => chrome.storage.local.remove(LEGACY_SAVED_LINKS_KEY, resolve));
@@ -233,29 +289,152 @@
     const remainingMinutes = Math.ceil(remainingSeconds / 60);
     const hours = Math.floor(remainingMinutes / 60);
     const minutes = remainingMinutes % 60;
-    const remaining = remainingSeconds === 0 ? "期限切れ"
-      : remainingSeconds < 60 ? "1分未満"
-        : hours > 0 ? `${hours}時間${minutes > 0 ? `${minutes}分` : ""}` : `${minutes}分`;
-    return `有効期限：${date}（JST）\n残り時間：${remainingSeconds > 0 ? "約" : ""}${remaining}`;
+    const remaining = remainingSeconds < 60 ? "1分未満"
+      : hours > 0 ? `${hours}時間${minutes > 0 ? `${minutes}分` : ""}` : `${minutes}分`;
+    const remainingText = remainingSeconds === 0
+      ? "有効期限が切れました"
+      : `残り時間：約${remaining}`;
+    return `有効期限：${date}（JST）\n${remainingText}`;
+  }
+
+  async function getHistorySettings() {
+    if (!globalThis.chrome?.storage?.local) return { archive: [], hidden: [] };
+    return await new Promise((resolve) => chrome.storage.local.get([HISTORY_ARCHIVE_KEY, HISTORY_HIDDEN_KEY, HISTORY_LIMIT_KEY], (data) => {
+      const storedLimit = Number(data?.[HISTORY_LIMIT_KEY]);
+      resolve({
+        archive: Array.isArray(data?.[HISTORY_ARCHIVE_KEY]) ? data[HISTORY_ARCHIVE_KEY] : [],
+        hidden: Array.isArray(data?.[HISTORY_HIDDEN_KEY]) ? data[HISTORY_HIDDEN_KEY] : [],
+        limit: HISTORY_LIMITS.includes(storedLimit) ? storedLimit : 20
+      });
+    }));
+  }
+
+  async function saveHistory(archive, hidden) {
+    if (!globalThis.chrome?.storage?.local) return;
+    await new Promise((resolve) => chrome.storage.local.set({
+      [HISTORY_ARCHIVE_KEY]: archive,
+      [HISTORY_HIDDEN_KEY]: hidden.slice(-500)
+    }, resolve));
+  }
+
+  function getYoutubeVideoId(url) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.hostname === "youtu.be") return parsed.pathname.slice(1).split("/")[0];
+      if (["youtube.com", "www.youtube.com", "m.youtube.com"].includes(parsed.hostname)) {
+        if (parsed.pathname === "/watch") return parsed.searchParams.get("v") || "";
+        const match = parsed.pathname.match(/^\/(?:shorts|embed)\/([A-Za-z0-9_-]+)/);
+        return match?.[1] || "";
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function getCurrentVideoTitle(videoUrl) {
+    const selectors = [
+      "ytd-reel-video-renderer[is-active] #video-title",
+      "ytd-reel-video-renderer[is-active] h2",
+      "yt-shorts-video-title-view-model h2",
+      "yt-shorts-video-title-view-model [role=heading]",
+      "ytd-watch-metadata h1 yt-formatted-string",
+      "h1 yt-formatted-string"
+    ];
+    for (const selector of selectors) {
+      const value = document.querySelector(selector)?.textContent?.trim();
+      if (value && value.length > 1) return value.slice(0, 500);
+    }
+    const metaTitle = document.querySelector('meta[name="title"]')?.content
+      || document.querySelector('meta[property="og:title"]')?.content
+      || "";
+    if (metaTitle.trim()) return metaTitle.trim().replace(/\s*-\s*YouTube\s*$/, "").slice(0, 500);
+    const pageTitle = document.title.replace(/\s*-\s*YouTube\s*$/, "").trim();
+    if (pageTitle && pageTitle.toLowerCase() !== "youtube shorts") return pageTitle.slice(0, 500);
+    return videoUrl;
+  }
+
+  async function removeSavedLinkHistory(directUrl) {
+    if (!directUrl) return;
+    const nativeResult = await sendNativeRequest({ action: "delete_generated_link", directUrl });
+    const current = await getHistorySettings();
+    const nextHidden = new Set(current.hidden || []);
+    nextHidden.add(directUrl);
+    const retained = (current.archive || []).filter((entry) => (entry?.directUrl || entry?.direct_url) !== directUrl);
+    await saveHistory(retained, [...nextHidden]);
+    await refreshSavedLinks();
+    if (!nativeResult?.ok) {
+      setStatus("表示上の履歴は削除しましたが、PC側の履歴ファイルは削除できませんでした", "error", nativeResult?.error || "連携プログラムの応答がありません");
+    }
   }
 
   async function refreshSavedLinks() {
     if (!ui) return;
+
+    // Native Messaging TXT files are authoritative. The extension-local
+    // archive supplies metadata only and never restores records missing from TXT.
+    const settings = await getHistorySettings();
+    let nativeEntries = [];
+    let nativeExpiredEntries = [];
+    let nativeError = "";
     const result = await sendNativeRequest({ action: "list_generated_links" });
+    if (result?.ok && Array.isArray(result.generatedLinks)) {
+      nativeEntries = result.generatedLinks;
+      nativeExpiredEntries = Array.isArray(result.expiredGeneratedLinks) ? result.expiredGeneratedLinks : [];
+    } else {
+      nativeError = result?.error || "連携プログラムから履歴を取得できませんでした";
+    }
+
     if (!ui) return;
     ui.savedLinksList.replaceChildren();
-    if (!result.ok) {
+    const archivedEntries = Array.isArray(settings.archive) ? settings.archive : [];
+    if (nativeEntries.length === 0 && nativeExpiredEntries.length === 0 && nativeError) {
       const error = document.createElement("div");
       error.className = "saved-links-empty";
-      error.textContent = result.error || "保存したリンクを読み込めませんでした";
+      error.textContent = `${nativeError}\nTXTから履歴を読み込めませんでした`;
       ui.savedLinksList.append(error);
       return;
     }
-    const saved = Array.isArray(result.generatedLinks) ? result.generatedLinks : [];
+
+    // generated-links.txt and expired-generated-links.txt are authoritative.
+    // Chrome storage may enrich matching records, but cannot resurrect records.
+    const archiveByUrl = new Map(archivedEntries.map((item) => [item?.directUrl || item?.direct_url || "", item]));
+    const mergeNativeEntries = (sourceEntries) => {
+      const mergedByUrl = new Map();
+      for (const rawItem of sourceEntries) {
+        const metadata = archiveByUrl.get(rawItem?.directUrl || rawItem?.direct_url || "") || {};
+        const item = { ...metadata, ...rawItem };
+        const directUrl = item?.directUrl || item?.direct_url || "";
+        if (!directUrl) continue;
+        const previous = mergedByUrl.get(directUrl) || {};
+        const merged = { ...previous, ...item, directUrl };
+        merged.videoUrl = item?.videoUrl || item?.video_url || previous.videoUrl || previous.video_url || "";
+        merged.title = item?.title || previous.title || merged.videoUrl || "YouTube動画";
+        let expiry = Number(item?.expiresAtMs ?? item?.expires_at_ms ?? previous.expiresAtMs ?? previous.expires_at_ms);
+        if (!Number.isFinite(expiry) || expiry <= 0) {
+          try {
+            const value = new URL(directUrl).searchParams.get("expire");
+            expiry = value && /^\d+$/.test(value) ? Number(value) * 1000 : 0;
+          } catch (_) { expiry = 0; }
+        }
+        merged.expiresAtMs = expiry || null;
+        merged.createdAtMs = Number(item?.createdAtMs || item?.created_at_ms || previous.createdAtMs || previous.created_at_ms || 0);
+        mergedByUrl.set(directUrl, merged);
+      }
+      return [...mergedByUrl.values()]
+        .sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0))
+        .slice(0, settings.limit || 20);
+    };
+    const validSaved = mergeNativeEntries(nativeEntries);
+    const expiredSaved = mergeNativeEntries(nativeExpiredEntries);
+    ui.validLinksTab.classList.toggle("active", savedLinksCategory === "valid");
+    ui.expiredLinksTab.classList.toggle("active", savedLinksCategory === "expired");
+    ui.validLinksTab.setAttribute("aria-selected", String(savedLinksCategory === "valid"));
+    ui.expiredLinksTab.setAttribute("aria-selected", String(savedLinksCategory === "expired"));
+    const saved = savedLinksCategory === "expired" ? expiredSaved : validSaved;
+    ui.historyLimitSelect.value = String(settings.limit || 20);
     if (saved.length === 0) {
       const empty = document.createElement("div");
       empty.className = "saved-links-empty";
-      empty.textContent = "有効な生成リンクはありません";
+      empty.textContent = savedLinksCategory === "expired" ? "期限切れのリンクはありません" : "有効なリンクはありません";
       ui.savedLinksList.append(empty);
       return;
     }
@@ -263,34 +442,98 @@
     for (const item of saved) {
       const card = document.createElement("article");
       card.className = "saved-link-item";
+      card.tabIndex = 0;
+      card.setAttribute("role", "link");
+      card.title = "クリックすると元のYouTube動画を開きます";
+      const openOriginalVideo = () => {
+        if (item.videoUrl) window.open(item.videoUrl, "_blank", "noopener,noreferrer");
+      };
+      card.addEventListener("click", (event) => {
+        if (event.target.closest("button, a, select, input")) return;
+        openOriginalVideo();
+      });
+      card.addEventListener("keydown", (event) => {
+        if ((event.key === "Enter" || event.key === " ") && event.target === card) {
+          event.preventDefault();
+          openOriginalVideo();
+        }
+      });
+      const row = document.createElement("div");
+      row.className = "saved-link-main";
+      const thumbnailWrap = document.createElement("div");
+      thumbnailWrap.className = "saved-link-thumbnail-wrap";
+      const thumbnail = document.createElement("img");
+      thumbnail.className = "saved-link-thumbnail";
+      const videoId = getYoutubeVideoId(item.videoUrl || "");
+      thumbnail.src = videoId ? `https://i.ytimg.com/vi/${encodeURIComponent(videoId)}/mqdefault.jpg` : "";
+      thumbnail.alt = "YouTube動画のサムネイル";
+      thumbnail.loading = "lazy";
+      thumbnail.referrerPolicy = "no-referrer";
+      thumbnail.addEventListener("error", () => { thumbnailWrap.hidden = true; }, { once: true });
+
+      thumbnailWrap.append(thumbnail);
+
+      const info = document.createElement("div");
+      info.className = "saved-link-info";
       const title = document.createElement("div");
       title.className = "saved-link-title";
       title.textContent = item.title || item.videoUrl || "YouTube動画";
-      const video = document.createElement("a");
-      video.className = "saved-link-video";
-      video.href = item.videoUrl;
-      video.target = "_blank";
-      video.rel = "noopener noreferrer";
-      video.textContent = item.videoUrl;
       const expiry = document.createElement("div");
       expiry.className = "saved-link-expiry";
-      expiry.textContent = formatSavedLinkExpiry(item.expiresAtMs);
-      const link = document.createElement("textarea");
-      link.className = "saved-link-url";
-      link.readOnly = true;
-      link.rows = 2;
-      link.value = item.directUrl;
-      const copy = document.createElement("button");
-      copy.type = "button";
-      copy.className = "action saved-link-copy";
-      copy.textContent = "リンクをコピー";
-      copy.addEventListener("click", async () => {
-        const copied = await copyText(item.directUrl);
-        copy.textContent = copied ? "コピーしました" : "リンク欄を選択してコピー";
-        if (!copied) { link.focus(); link.select(); }
-        setTimeout(() => { copy.textContent = "リンクをコピー"; }, 1800);
+      expiry.textContent = formatSavedLinkExpiry(Number(item.expiresAtMs));
+      info.append(title, expiry);
+      row.append(thumbnailWrap, info);
+      card.append(row);
+
+      const actions = document.createElement("div");
+      actions.className = "saved-link-actions";
+      const regenerate = document.createElement("button");
+      regenerate.type = "button";
+      regenerate.className = "action saved-link-regenerate";
+      regenerate.textContent = "再生成";
+      regenerate.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        regenerate.disabled = true;
+        regenerate.textContent = "再生成中...";
+        try {
+          // Open the generator panel first. The Native Messaging Host replaces
+          // the old history record only after the new URL has been generated.
+          setSavedLinksPanelOpen(false);
+          setPanelOpen(true);
+          ui.panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          generationState.videoUrl = item.videoUrl || "";
+          generationState.resultUrl = "";
+          generationState.expirySeconds = null;
+          if (ui.videoUrl) ui.videoUrl.value = item.videoUrl || "";
+          renderState();
+          await generateCurrentVideo(true, item.videoUrl, item.title || "", item.directUrl);
+        } catch (error) {
+          regenerate.disabled = false;
+          regenerate.textContent = "再生成";
+          setStatus("再生成に失敗しました", "error", error.message || String(error));
+        }
       });
-      card.append(title, video, expiry, link, copy);
+      actions.append(regenerate);
+
+      // The Native Messaging Host separates valid/expired TXT records. Use the selected list category.
+      const expired = savedLinksCategory === "expired";
+      const rightButton = document.createElement("button");
+      rightButton.type = "button";
+      rightButton.className = expired ? "action saved-link-copy danger" : "action saved-link-copy primary";
+      rightButton.textContent = expired ? "リストから削除" : "リンクをコピー";
+      rightButton.title = expired ? "期限切れの履歴をリストから削除" : "このリンクをコピー";
+      rightButton.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        if (expired) {
+          await removeSavedLinkHistory(item.directUrl);
+          return;
+        }
+        const copied = await copyText(item.directUrl);
+        rightButton.textContent = copied ? "コピーしました" : "コピーできませんでした";
+        setTimeout(() => { rightButton.textContent = "リンクをコピー"; }, 1800);
+      });
+      actions.append(rightButton);
+      card.append(actions);
       ui.savedLinksList.append(card);
     }
   }
@@ -307,7 +550,8 @@
     const style = document.createElement("style");
     style.textContent = `
       :host { all: initial; display:block; width:100%; font-family:Roboto,Arial,sans-serif; }
-      *, *::before, *::after { box-sizing:border-box; }
+      *, *::before, *::after { box-sizing:border-box; -webkit-user-select:none; user-select:none; }
+      input,textarea { -webkit-user-select:text; user-select:text; }
       .root { width:100%; color:#f1f3f4; font-family:Roboto,Arial,sans-serif; }
       .root.shorts-mode { position:relative; width:48px; }
       .root.shorts-mode .brand,.root.shorts-mode .divider,.root.shorts-mode .saved-links-trigger,.root.shorts-mode .version-trigger,.root.shorts-mode .hint { display:none !important; }
@@ -324,15 +568,19 @@
       .brand-mark svg { width:16px; height:16px; }
       .divider { height:24px; width:1px; background:rgba(255,255,255,.13); }
       .trigger {
-        appearance:none; border:0; min-height:36px; padding:0 12px; border-radius:7px;
+        appearance:none; border:1px solid #b5a8ff; min-height:36px; padding:0 12px; border-radius:7px;
         display:inline-flex; align-items:center; justify-content:center; gap:8px;
-        background:rgba(32,42,55,.42); color:#eaf1fb; cursor:pointer;
+        /* Use the neighboring buttons' blue-gray outline color as a fully opaque fill. */
+        background:#7893b2; color:#142236; cursor:pointer;
         font:600 13px/1 Roboto,Arial,sans-serif; white-space:nowrap;
-        transition:background .14s ease,color .14s ease;
+        box-shadow:0 1px 3px rgba(0,0,0,.22);
+        transition:background .14s ease,color .14s ease,border-color .14s ease,box-shadow .14s ease;
       }
-      .trigger:hover,.trigger:focus-visible { background:rgba(52,70,91,.68); outline:none; }
-      .trigger[aria-expanded="true"] { background:rgba(59,94,137,.72); color:#fff; }
-      .trigger svg { width:17px; height:17px; flex:0 0 17px; }
+      .trigger:hover:not(:disabled),.trigger:focus-visible { background:#89a3c1; border-color:#d0c8ff; outline:none; box-shadow:0 0 0 1px rgba(181,168,255,.22),0 2px 8px rgba(0,0,0,.24); }
+      .trigger[aria-expanded="true"] { background:#637f9f; border-color:#c0b5ff; color:#fff; }
+      .trigger svg { width:22px; height:22px; flex:0 0 22px; }
+      /* Shorts uses the same trigger as a compact round icon button, so give its link icon extra visual weight. */
+      .root.shorts-mode .trigger svg { width:24px; height:24px; flex:0 0 24px; }
       /* Restore the labeled version button from the reference toolbar UI. */
       .version-trigger {
         appearance:none; border:1px solid rgba(120,147,178,.28); min-height:36px; padding:0 12px;
@@ -381,6 +629,9 @@
       .field input::placeholder,.field textarea::placeholder { color:#7e91a7; }
       .expiry-info { margin:0 0 4px; color:#c5d1df; font-size:11px; line-height:1.5; white-space:pre-line; overflow-wrap:anywhere; }
       .expiry-info[hidden] { display:none !important; }
+      .saved-link-expired { margin:0 0 8px; color:#ff8f8f; font-size:11px; font-weight:800; }
+      .action.danger { border-color:#b94b55; background:#9f303b; color:#fff; }
+      .action.danger:hover:not(:disabled) { background:#c13d49; }
       .status { min-height:20px; margin:2px 0 4px; color:#e0e8f2; font-size:13px; font-weight:700; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
       .status[data-kind="success"] { color:#8fe1b8; }
       .status[data-kind="error"] { color:#ffaaaa; }
@@ -397,6 +648,48 @@
       .action:disabled { opacity:.48; cursor:default; }
       .footnote { margin-top:11px; padding-top:9px; border-top:1px solid rgba(255,255,255,.1); color:#91a3b8; font-size:10px; line-height:1.5; }
       .version-intro { margin:-3px 0 12px; color:#ffe0a0; font-size:11px; line-height:1.6; white-space:pre-line; }
+      .extension-update-card { padding:11px; margin:0 0 12px; border:1px solid #6257a6; border-radius:8px; background:linear-gradient(145deg,#292443,#182535); }
+      .extension-update-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:9px; }
+      .extension-update-title { color:#f3f0ff; font-size:12px; font-weight:800; }
+      .extension-update-badge { padding:3px 8px; border-radius:999px; color:#d7d0ff; background:#403866; font-size:10px; font-weight:700; white-space:nowrap; }
+      .extension-update-badge.good { color:#9be6c9; background:#1d3b34; }
+      .extension-update-badge.warn { color:#ffe0a0; background:#59451f; }
+      .extension-update-badge.bad { color:#ffb7b7; background:#512d39; }
+      .extension-update-grid { display:grid; grid-template-columns:1fr 1fr; gap:7px; margin-bottom:9px; }
+      .extension-update-cell { min-width:0; padding:7px 8px; border-radius:6px; background:#101c2a; }
+      .extension-update-label { display:block; margin-bottom:4px; color:#a99fe0; font-size:10px; }
+      .extension-update-value { display:block; color:#f0edff; font-size:11px; overflow-wrap:anywhere; }
+      .extension-update-notes { max-height:180px; overflow:auto; margin:0 0 9px; padding:9px; border:1px solid #514783; border-radius:7px; background:#111522; color:#e7e4ff; font-size:10px; line-height:1.6; overflow-wrap:anywhere; scrollbar-width:thin; scrollbar-color:#8c7bff #111522; }
+      .extension-update-notes[hidden] { display:none !important; }
+      .extension-update-notes p { margin:4px 0; }
+      .extension-update-notes .changelog-md-heading { margin:9px 0 4px; color:#c9c0ff; font-size:11px; line-height:1.4; font-weight:800; }
+      .extension-update-notes .changelog-md-heading:first-child { margin-top:0; }
+      .extension-update-notes .changelog-md-heading.depth-1 { font-size:13px; }
+      .extension-update-notes .changelog-md-heading.depth-2 { font-size:12px; }
+      .extension-update-notes .changelog-md-heading.depth-3 { font-size:11px; }
+      .extension-update-notes .changelog-md-heading.depth-4,.extension-update-notes .changelog-md-heading.depth-5,.extension-update-notes .changelog-md-heading.depth-6 { font-size:10px; }
+      .extension-update-notes ul,.extension-update-notes ol { margin:4px 0 6px; padding-left:18px; }
+      .extension-update-notes li { margin:2px 0; }
+      .extension-update-notes code { padding:1px 4px; border-radius:4px; background:#29283d; color:#dcd6ff; }
+      .extension-update-notes a { color:#a9caff; text-decoration:underline; }
+      .extension-update-notes hr { border:0; border-top:1px solid #514783; margin:7px 0; }
+      .extension-update-notice { margin:0 0 8px; color:#ffb8b8; font-size:11px; font-weight:800; line-height:1.65; white-space:pre-line; }
+      .extension-update-notice[hidden],.extension-update-booth[hidden] { display:none !important; }
+      .extension-update-booth { display:block; width:100%; min-height:38px; margin:0 0 10px; border:1px solid #ff6b75; border-radius:7px; padding:0 12px; background:#c6283d; color:#fff; cursor:pointer; font:800 11px/1 Roboto,Arial,sans-serif; box-shadow:0 2px 7px #0005; }
+      .extension-update-booth:hover { background:#e13a50; }
+      .extension-update-actions { display:flex; gap:8px; }
+      .extension-update-actions button { flex:1; min-width:0; }
+      .extension-update-check { width:100%; min-height:34px; border:1px solid #7669bd; border-radius:6px; padding:0 10px; background:#51458b; color:#fff; cursor:pointer; font:700 11px/1 Roboto,Arial,sans-serif; }
+      .extension-update-check:hover:not(:disabled) { background:#6557a7; }
+      .extension-update-check:disabled { opacity:.55; cursor:default; }
+      .version-category-tabs { display:flex; align-items:stretch; gap:0; margin:0 0 11px; border-bottom:1px solid #4b526d; }
+      .version-category-tab { flex:1; min-width:0; min-height:35px; border:0; border-bottom:2px solid transparent; border-radius:0; padding:7px 4px 8px; background:transparent; color:#929bb0; cursor:pointer; font:700 10px/1.25 Roboto,Arial,sans-serif; transition:color .15s ease,border-color .15s ease,background .15s ease; }
+      .version-category-tab:hover { color:#e2ddff; background:#ffffff08; }
+      .version-category-tab.active { color:#e5e0ff; border-bottom-color:#a99dff; }
+      .version-category-content[hidden] { display:none !important; }
+      .extension-update-notes::-webkit-scrollbar,.version-panel::-webkit-scrollbar { width:8px; height:8px; }
+      .extension-update-notes::-webkit-scrollbar-track,.version-panel::-webkit-scrollbar-track { border-radius:999px; background:#111522; }
+      .extension-update-notes::-webkit-scrollbar-thumb,.version-panel::-webkit-scrollbar-thumb { border:2px solid #111522; border-radius:999px; background:linear-gradient(180deg,#a99dff,#7462f2); }
       .version-item { padding:11px; margin:0 0 9px; border:1px solid rgba(255,255,255,.09); border-radius:7px; background:#182535; }
       .version-item-head { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:9px; }
       .version-name { color:#f3f7fc; font-size:12px; font-weight:700; }
@@ -429,15 +722,38 @@
       .version-message { margin-top:9px; color:#aebdd0; font-size:11px; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; }
       .version-message.success { color:#8fe1b8; }
       .version-message.error { color:#ffaaaa; }
-      .saved-links-list { max-height:400px; overflow:auto; }
+      .saved-links-list { max-height:400px; overflow:auto; padding-right:4px; scrollbar-width:thin; scrollbar-color:#8c7bff #111c2a; }
+      *::-webkit-scrollbar-button,
+      *::-webkit-scrollbar-button:single-button,
+      *::-webkit-scrollbar-button:vertical:decrement,
+      *::-webkit-scrollbar-button:vertical:increment,
+      *::-webkit-scrollbar-button:horizontal:decrement,
+      *::-webkit-scrollbar-button:horizontal:increment { display:none !important; width:0 !important; height:0 !important; }
+      .saved-links-list::-webkit-scrollbar,.panel::-webkit-scrollbar { width:8px; height:8px; }
+      .saved-links-list::-webkit-scrollbar-track,.panel::-webkit-scrollbar-track { border-radius:999px; background:#111c2a; }
+      .saved-links-list::-webkit-scrollbar-thumb,.panel::-webkit-scrollbar-thumb { min-height:28px; border:2px solid #111c2a; border-radius:999px; background:linear-gradient(180deg,#a99dff,#7462f2); }
+      .saved-links-list::-webkit-scrollbar-thumb:hover,.panel::-webkit-scrollbar-thumb:hover { background:linear-gradient(180deg,#c0b7ff,#8c7bff); }
+      .saved-links-list::-webkit-scrollbar-corner,.panel::-webkit-scrollbar-corner { background:#111c2a; }
       .saved-links-empty { padding:16px 8px; color:#aebdd0; text-align:center; font-size:12px; }
-      .saved-link-item { min-width:0; padding:10px; margin:0 0 8px; border:1px solid rgba(255,255,255,.1); border-radius:7px; background:rgba(16,28,42,.78); }
-      .saved-link-title { margin-bottom:5px; color:#f3f7fc; font-size:12px; font-weight:700; overflow-wrap:anywhere; }
-      .saved-link-video { display:block; margin-bottom:6px; color:#9fc8f4; font-size:10px; overflow-wrap:anywhere; }
-      .saved-link-expiry { margin-bottom:7px; color:#c5d1df; font-size:10px; }
-      .saved-link-url { width:100%; min-height:52px; resize:vertical; border:1px solid #43566d; border-radius:6px; padding:8px; background:rgba(17,28,42,.86); color:#e8f0fa; font:11px/1.45 Consolas,"Yu Gothic UI",monospace; overflow-wrap:anywhere; }
-      .saved-link-copy { width:100%; margin-top:7px; background:rgba(43,64,88,.58); }
+      .saved-history-limit { display:flex; align-items:center; justify-content:space-between; gap:10px; margin:0 0 10px; color:#c5d1df; font-size:11px; font-weight:700; }
+      .saved-history-limit select { min-width:88px; border:1px solid #536981; border-radius:6px; padding:6px 8px; background:#111c2a; color:#eff6ff; font:600 11px Roboto,Arial,sans-serif; }
+      .saved-links-category-tabs { margin:0 0 10px; }
+      .saved-link-item { cursor:pointer; min-width:0; padding:10px; margin:0 0 8px; border:1px solid rgba(255,255,255,.1); border-radius:7px; background:rgba(16,28,42,.78); transition:border-color .16s ease,background .16s ease,box-shadow .16s ease; }
+      .saved-link-item:hover { border-color:rgba(169,157,255,.62); background:rgba(38,43,68,.92); box-shadow:0 0 0 1px rgba(169,157,255,.2),0 0 12px rgba(140,123,255,.17); }
+      .saved-link-item:focus-visible { outline:2px solid rgba(169,157,255,.8); outline-offset:2px; box-shadow:0 0 0 1px rgba(169,157,255,.2),0 0 12px rgba(140,123,255,.17); }
+      .saved-link-main { display:flex; align-items:flex-start; gap:10px; min-width:0; }
+      .saved-link-thumbnail-wrap { position:relative; width:112px; height:63px; flex:0 0 112px; overflow:hidden; border-radius:5px; background:#0b1420; }
+      .saved-link-thumbnail-wrap[hidden] { display:none; }
+      .saved-link-thumbnail { display:block; width:100%; height:100%; object-fit:cover; }
+      .saved-link-info { min-width:0; flex:1; }
+      .saved-link-title { margin-bottom:7px; color:#f3f7fc; font-size:12px; font-weight:700; overflow-wrap:anywhere; }
+      .saved-link-expiry { color:#c5d1df; font-size:10px; line-height:1.55; white-space:pre-line; }
+      .saved-link-actions { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:9px; }
+      .saved-link-actions .action { width:100%; margin:0; }
+      .saved-link-copy { background:rgba(43,64,88,.58); }
       .saved-link-copy:hover { background:rgba(56,85,116,.72); }
+      .saved-link-copy.primary { border-color:#5288c5; background:#356ba5; color:#fff; }
+      .saved-link-copy.primary:hover { background:#427fbd; }
       @media(max-width:560px) { .hint { display:none; } .enhancer-bar { padding-inline:8px; gap:6px; } .panel { padding:11px; } .version-trigger,.saved-links-trigger { padding-inline:8px; font-size:11px; } .trigger { padding-inline:8px; font-size:11px; } }
     `;
 
@@ -483,7 +799,8 @@
 
     const hint = document.createElement("span");
     hint.className = "hint";
-    hint.textContent = "動画プレイヤー用の直リンクを生成";
+    hint.textContent = "";
+    hint.hidden = true;
     // Keep the generator and version-check controls adjacent at the right edge.
     bar.append(brand, divider, savedLinksTriggerButton, trigger, versionTrigger, hint);
 
@@ -517,12 +834,13 @@
     const resultFieldWrap = document.createElement("div");
     resultFieldWrap.className = "field";
     const resultLabel = document.createElement("label");
-    resultLabel.textContent = "生成されたVRChat用リンク";
+    resultLabel.textContent = "生成したリンク";
     const resultUrlField = document.createElement("textarea");
     resultUrlField.readOnly = true;
     resultUrlField.rows = 2;
     resultUrlField.spellcheck = false;
     resultUrlField.placeholder = "生成されたリンクがここに表示されます";
+    resultUrlField.hidden = true;
     resultFieldWrap.append(resultLabel, resultUrlField);
 
     const expiryInfo = document.createElement("div");
@@ -572,9 +890,53 @@
     savedLinksCloseButton.setAttribute("aria-label", "閉じる");
     savedLinksCloseButton.textContent = "×";
     savedLinksHead.append(savedLinksTitle, savedLinksCloseButton);
+    const historyLimitRow = document.createElement("div");
+    historyLimitRow.className = "saved-history-limit";
+    const historyLimitLabel = document.createElement("label");
+    historyLimitLabel.textContent = "履歴の最大保存数";
+    historyLimitLabel.htmlFor = "vrc-saved-history-limit";
+    const historyLimitSelect = document.createElement("select");
+    historyLimitSelect.id = "vrc-saved-history-limit";
+    for (const limit of HISTORY_LIMITS) {
+      const option = document.createElement("option");
+      option.value = String(limit);
+      option.textContent = `${limit}件`;
+      historyLimitSelect.append(option);
+    }
+    historyLimitSelect.value = "20";
+    historyLimitSelect.addEventListener("change", async () => {
+      const limit = HISTORY_LIMITS.includes(Number(historyLimitSelect.value)) ? Number(historyLimitSelect.value) : 20;
+      const current = await getHistorySettings();
+      const keep = (current.archive || []).slice(0, limit);
+      const hidden = new Set(current.hidden || []);
+      (current.archive || []).slice(limit).forEach((entry) => hidden.add(entry.directUrl));
+      if (globalThis.chrome?.storage?.local) {
+        await new Promise((resolve) => chrome.storage.local.set({ [HISTORY_LIMIT_KEY]: limit }, resolve));
+      }
+      await saveHistory(keep, [...hidden]);
+      refreshSavedLinks();
+    });
+    historyLimitRow.append(historyLimitLabel, historyLimitSelect);
+    const savedLinksCategoryTabs = document.createElement("div");
+    savedLinksCategoryTabs.className = "version-category-tabs saved-links-category-tabs";
+    savedLinksCategoryTabs.setAttribute("role", "tablist");
+    savedLinksCategoryTabs.setAttribute("aria-label", "生成したリンクのカテゴリ");
+    const validLinksTab = document.createElement("button");
+    validLinksTab.type = "button";
+    validLinksTab.className = "version-category-tab active";
+    validLinksTab.textContent = "有効なリンク";
+    validLinksTab.setAttribute("role", "tab");
+    validLinksTab.setAttribute("aria-selected", "true");
+    const expiredLinksTab = document.createElement("button");
+    expiredLinksTab.type = "button";
+    expiredLinksTab.className = "version-category-tab";
+    expiredLinksTab.textContent = "期限切れのリンク";
+    expiredLinksTab.setAttribute("role", "tab");
+    expiredLinksTab.setAttribute("aria-selected", "false");
+    savedLinksCategoryTabs.append(validLinksTab, expiredLinksTab);
     const savedLinksList = document.createElement("div");
     savedLinksList.className = "saved-links-list";
-    savedLinksPanel.append(savedLinksHead, savedLinksList);
+    savedLinksPanel.append(savedLinksHead, historyLimitRow, savedLinksCategoryTabs, savedLinksList);
 
     // Manual tool-version panel. Opening it does not contact the network;
     // only the explicit check button performs a release-feed check.
@@ -587,7 +949,7 @@
     versionHead.className = "panel-head";
     const versionTitle = document.createElement("div");
     versionTitle.className = "panel-title";
-    versionTitle.textContent = "ツールのバージョン確認";
+    versionTitle.textContent = "更新確認";
     const versionClose = document.createElement("button");
     versionClose.type = "button";
     versionClose.className = "close";
@@ -598,6 +960,91 @@
     const versionIntro = document.createElement("p");
     versionIntro.className = "version-intro";
     versionIntro.textContent = "確認結果は約30分キャッシュされます。各ツールの「更新を確認」から状態を確認し、更新がある場合は隣の「更新する」を押してください。\n未導入のツールは初回セットアップボタンからまとめてインストールできます。";
+
+
+    const versionCategoryTabs = document.createElement("div");
+    versionCategoryTabs.className = "version-category-tabs";
+    versionCategoryTabs.setAttribute("role", "tablist");
+    versionCategoryTabs.setAttribute("aria-label", "更新確認のカテゴリ");
+    const toolUpdateTab = document.createElement("button");
+    toolUpdateTab.type = "button";
+    toolUpdateTab.className = "version-category-tab active";
+    toolUpdateTab.textContent = "ツールの更新確認";
+    toolUpdateTab.setAttribute("role", "tab");
+    toolUpdateTab.setAttribute("aria-selected", "true");
+    const extensionUpdateTab = document.createElement("button");
+    extensionUpdateTab.type = "button";
+    extensionUpdateTab.className = "version-category-tab";
+    extensionUpdateTab.textContent = "拡張機能の更新確認";
+    extensionUpdateTab.setAttribute("role", "tab");
+    extensionUpdateTab.setAttribute("aria-selected", "false");
+    versionCategoryTabs.append(toolUpdateTab, extensionUpdateTab);
+
+    const toolUpdateCategory = document.createElement("div");
+    toolUpdateCategory.className = "version-category-content";
+    const extensionUpdateCategory = document.createElement("div");
+    extensionUpdateCategory.className = "version-category-content";
+    extensionUpdateCategory.hidden = true;
+    function setVersionCategory(category) {
+      const showExtension = category === "extension";
+      toolUpdateTab.classList.toggle("active", !showExtension);
+      extensionUpdateTab.classList.toggle("active", showExtension);
+      toolUpdateTab.setAttribute("aria-selected", String(!showExtension));
+      extensionUpdateTab.setAttribute("aria-selected", String(showExtension));
+      toolUpdateCategory.hidden = showExtension;
+      extensionUpdateCategory.hidden = !showExtension;
+    }
+    toolUpdateTab.addEventListener("click", () => setVersionCategory("tool"));
+    extensionUpdateTab.addEventListener("click", () => setVersionCategory("extension"));
+
+    const extensionUpdateCard = document.createElement("section");
+    extensionUpdateCard.className = "extension-update-card";
+    const extensionUpdateHead = document.createElement("div");
+    extensionUpdateHead.className = "extension-update-head";
+    const extensionUpdateTitle = document.createElement("strong");
+    extensionUpdateTitle.className = "extension-update-title";
+    extensionUpdateTitle.textContent = "拡張機能の更新確認";
+    const extensionUpdateBadge = document.createElement("span");
+    extensionUpdateBadge.className = "extension-update-badge";
+    extensionUpdateBadge.textContent = "未確認";
+    extensionUpdateHead.append(extensionUpdateTitle, extensionUpdateBadge);
+    const extensionUpdateGrid = document.createElement("div");
+    extensionUpdateGrid.className = "extension-update-grid";
+    function makeExtensionVersionCell(labelText, valueText) {
+      const cell = document.createElement("div");
+      cell.className = "extension-update-cell";
+      const label = document.createElement("span");
+      label.className = "extension-update-label";
+      label.textContent = labelText;
+      const value = document.createElement("strong");
+      value.className = "extension-update-value";
+      value.textContent = valueText;
+      cell.append(label, value);
+      return { cell, value };
+    }
+    const extensionCurrent = makeExtensionVersionCell("インストール済み", `v${chrome.runtime.getManifest().version}`);
+    const extensionLatest = makeExtensionVersionCell("GitHub最新版", "未確認");
+    extensionUpdateGrid.append(extensionCurrent.cell, extensionLatest.cell);
+    const extensionUpdateNotes = document.createElement("div");
+    extensionUpdateNotes.className = "extension-update-notes";
+    extensionUpdateNotes.hidden = true;
+    const extensionUpdateNotice = document.createElement("div");
+    extensionUpdateNotice.className = "extension-update-notice";
+    extensionUpdateNotice.textContent = "拡張機能の更新があります！BOOTHから最新版をダウンロードしてください\n拡張機能は一度削除し、再度拡張機能の最新版を読み込んでください";
+    extensionUpdateNotice.hidden = true;
+    const extensionBoothButton = document.createElement("button");
+    extensionBoothButton.type = "button";
+    extensionBoothButton.className = "extension-update-booth";
+    extensionBoothButton.textContent = "BOOTHから最新版をダウンロード";
+    extensionBoothButton.hidden = true;
+    const extensionUpdateActions = document.createElement("div");
+    extensionUpdateActions.className = "extension-update-actions";
+    const extensionUpdateCheckButton = document.createElement("button");
+    extensionUpdateCheckButton.type = "button";
+    extensionUpdateCheckButton.className = "extension-update-check";
+    extensionUpdateCheckButton.textContent = "拡張機能の更新を確認";
+    extensionUpdateActions.append(extensionUpdateCheckButton);
+    extensionUpdateCard.append(extensionUpdateHead, extensionUpdateGrid, extensionUpdateNotes, extensionUpdateNotice, extensionBoothButton, extensionUpdateActions);
 
     function makeVersionItem(name, prefix) {
       const item = document.createElement("div");
@@ -671,7 +1118,9 @@
     versionMessage.setAttribute("aria-live", "polite");
     versionMessage.textContent = versionState.message;
 
-    versionPanel.append(versionHead, versionIntro, ytVersionUi.item, denoVersionUi.item, firstSetupButton, checkVersionsButton, versionMessage);
+    toolUpdateCategory.append(versionIntro, ytVersionUi.item, denoVersionUi.item, firstSetupButton, checkVersionsButton, versionMessage);
+    extensionUpdateCategory.append(extensionUpdateCard);
+    versionPanel.append(versionHead, versionCategoryTabs, toolUpdateCategory, extensionUpdateCategory);
     root.append(bar, panel, savedLinksPanel, versionPanel);
     shadow.append(style, root);
     const instance = {
@@ -684,10 +1133,21 @@
       versionPanel,
       versionTriggerButton: versionTrigger,
       versionCloseButton: versionClose,
+      extensionUpdateBadge,
+      extensionCurrentVersion: extensionCurrent.value,
+      extensionLatestVersion: extensionLatest.value,
+      extensionUpdateNotes,
+      extensionUpdateNotice,
+      extensionBoothButton,
+      extensionUpdateCheckButton,
+      setVersionCategory,
       savedLinksPanel,
       savedLinksTriggerButton,
       savedLinksCloseButton,
       savedLinksList,
+      historyLimitSelect,
+      validLinksTab,
+      expiredLinksTab,
       checkVersionsButton,
       firstSetupButton,
       versionMessage,
@@ -721,23 +1181,42 @@
     regenerateButton.addEventListener("click", () => generateCurrentVideo(true));
     copyButton.addEventListener("click", async () => {
       if (!generationState.resultUrl) return;
-      const ok = await copyText(generationState.resultUrl);
-      detail.textContent = ok ? "リンクをクリップボードにコピーしました" : "自動コピーできませんでした。リンク欄を選択してコピーしてください";
-      if (!ok) { resultUrlField.focus(); resultUrlField.select(); }
+      const directUrl = generationState.resultUrl;
+      if (generationState.expirySeconds && generationState.expirySeconds * 1000 <= Date.now()) {
+        await removeSavedLinkHistory(directUrl);
+        generationState.resultUrl = "";
+        generationState.expirySeconds = null;
+        renderState();
+        return;
+      }
+      const ok = await copyText(directUrl);
+      detail.textContent = ok ? "リンクをクリップボードにコピーしました" : "コピーできませんでした。";
     });
 
     versionTrigger.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      setVersionPanelOpen(versionPanel.hidden);
+      const opening = versionPanel.hidden;
+      setVersionPanelOpen(opening);
+      if (opening && !versionState.extensionChecked && !versionState.extensionChecking) checkExtensionUpdate(false);
     });
     versionClose.addEventListener("click", () => setVersionPanelOpen(false));
+    extensionUpdateCheckButton.addEventListener("click", () => checkExtensionUpdate(true));
+    extensionBoothButton.addEventListener("click", () => window.open(EXTENSION_BOOTH_URL, "_blank", "noopener,noreferrer"));
     savedLinksTriggerButton.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
       setSavedLinksPanelOpen(savedLinksPanel.hidden);
     });
     savedLinksCloseButton.addEventListener("click", () => setSavedLinksPanelOpen(false));
+    validLinksTab.addEventListener("click", () => {
+      savedLinksCategory = "valid";
+      refreshSavedLinks();
+    });
+    expiredLinksTab.addEventListener("click", () => {
+      savedLinksCategory = "expired";
+      refreshSavedLinks();
+    });
     checkVersionsButton.addEventListener("click", () => checkToolVersions());
     ytVersionUi.checkButton.addEventListener("click", () => checkToolVersions("yt"));
     denoVersionUi.checkButton.addEventListener("click", () => checkToolVersions("deno"));
@@ -816,6 +1295,178 @@
     }
   }
 
+  const EXTENSION_CHANGELOG_URL = "https://raw.githubusercontent.com/N0A-vrc/VRChat-YouTube-Link-Generator/main/CHANGELOG.md";
+  const EXTENSION_BOOTH_URL = "https://n0a-tools.booth.pm/items/9384757";
+
+  function compareExtensionVersions(a, b) {
+    const aa = String(a).split(".").map((part) => Number.parseInt(part, 10) || 0);
+    const bb = String(b).split(".").map((part) => Number.parseInt(part, 10) || 0);
+    for (let i = 0; i < Math.max(aa.length, bb.length); i += 1) {
+      const diff = (aa[i] || 0) - (bb[i] || 0);
+      if (diff) return diff > 0 ? 1 : -1;
+    }
+    return 0;
+  }
+
+  function parseLatestExtensionChangelog(markdown) {
+    const headings = [...markdown.matchAll(/^##\s+\[([^\]]+)\](?:\s+-[^\r\n]*)?\s*$/gm)];
+    if (!headings.length) return null;
+    const first = headings[0];
+    const start = first.index + first[0].length;
+    const end = headings[1] ? headings[1].index : markdown.length;
+    return { version: first[1].trim(), notes: markdown.slice(start, end).trim() };
+  }
+
+  function appendExtensionChangelogInline(parent, text) {
+    const tokenPattern = /(\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\*\*.+?\*\*|`[^`]+`|\*[^*]+\*)/g;
+    let lastIndex = 0;
+    for (const match of text.matchAll(tokenPattern)) {
+      if (match.index > lastIndex) parent.append(document.createTextNode(text.slice(lastIndex, match.index)));
+      const token = match[0];
+      if (token.startsWith('**')) {
+        const strong = document.createElement('strong');
+        strong.textContent = token.slice(2, -2);
+        parent.append(strong);
+      } else if (token.startsWith('`')) {
+        const code = document.createElement('code');
+        code.textContent = token.slice(1, -1);
+        parent.append(code);
+      } else if (token.startsWith('*')) {
+        const em = document.createElement('em');
+        em.textContent = token.slice(1, -1);
+        parent.append(em);
+      } else {
+        const linkMatch = token.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
+        if (linkMatch) {
+          const link = document.createElement('a');
+          link.textContent = linkMatch[1];
+          link.href = linkMatch[2];
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          parent.append(link);
+        }
+      }
+      lastIndex = match.index + token.length;
+    }
+    if (lastIndex < text.length) parent.append(document.createTextNode(text.slice(lastIndex)));
+  }
+
+  function renderExtensionChangelogMarkdown(container, markdown, titleText = '') {
+    container.replaceChildren();
+    if (titleText) {
+      const title = document.createElement('strong');
+      title.className = 'changelog-heading';
+      title.textContent = titleText;
+      container.append(title);
+    }
+    let paragraph = [];
+    let list = null;
+    let listType = '';
+    const closeList = () => { list = null; listType = ''; };
+    const flushParagraph = () => {
+      if (!paragraph.length) return;
+      const p = document.createElement('p');
+      paragraph.forEach((line, index) => {
+        if (index) p.append(document.createElement('br'));
+        appendExtensionChangelogInline(p, line);
+      });
+      container.append(p);
+      paragraph = [];
+    };
+    for (const line of String(markdown || '').replace(/\r/g, '').split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) { flushParagraph(); closeList(); continue; }
+      const heading = trimmed.match(/^(#{1,6})\s+(.+)$/);
+      if (heading) {
+        flushParagraph(); closeList();
+        const h = document.createElement('h3');
+        h.className = `changelog-md-heading depth-${heading[1].length}`;
+        appendExtensionChangelogInline(h, heading[2]);
+        container.append(h);
+        continue;
+      }
+      if (/^(---+|\*\*\*+|___+)$/.test(trimmed)) {
+        flushParagraph(); closeList(); container.append(document.createElement('hr')); continue;
+      }
+      const bullet = trimmed.match(/^[-*+]\s+(.+)$/);
+      const numbered = trimmed.match(/^\d+[.)]\s+(.+)$/);
+      if (bullet || numbered) {
+        flushParagraph();
+        const type = bullet ? 'ul' : 'ol';
+        if (!list || listType !== type) {
+          closeList(); list = document.createElement(type); listType = type;
+          container.append(list);
+        }
+        const li = document.createElement('li');
+        appendExtensionChangelogInline(li, (bullet || numbered)[1]);
+        list.append(li);
+        continue;
+      }
+      closeList();
+      paragraph.push(trimmed);
+    }
+    flushParagraph();
+  }
+
+  async function checkExtensionUpdate(showErrors = false) {
+    if (!ui || versionState.extensionChecking) return;
+    versionState.extensionChecking = true;
+    ui.extensionUpdateCheckButton.disabled = true;
+    ui.extensionUpdateCheckButton.textContent = "確認中です...";
+    ui.extensionUpdateBadge.textContent = "確認中";
+    ui.extensionUpdateBadge.className = "extension-update-badge";
+    ui.extensionLatestVersion.textContent = "取得中...";
+    ui.extensionUpdateNotes.hidden = true;
+    ui.extensionUpdateNotice.hidden = true;
+    ui.extensionBoothButton.hidden = true;
+    ui.versionTriggerButton.classList.remove("has-update-notice");
+    try {
+      const response = await fetch(`${EXTENSION_CHANGELOG_URL}?t=${Date.now()}`, { cache: "no-store" });
+      if (!response.ok) throw new Error(`GitHubから更新履歴を取得できませんでした (HTTP ${response.status})`);
+      const markdown = await response.text();
+      const latest = parseLatestExtensionChangelog(markdown);
+      if (!latest || !/^\d+(?:\.\d+){1,3}$/.test(latest.version)) throw new Error("CHANGELOG.mdから最新バージョンを読み取れませんでした");
+      const current = chrome.runtime.getManifest().version;
+      ui.extensionLatestVersion.textContent = `v${latest.version}`;
+      const comparison = compareExtensionVersions(latest.version, current);
+      versionState.extensionUpdateAvailable = comparison > 0;
+      if (comparison > 0) {
+        ui.setVersionCategory("extension");
+        ui.extensionUpdateBadge.textContent = "更新あり";
+        ui.extensionUpdateBadge.className = "extension-update-badge warn";
+        ui.versionTriggerButton.classList.add("has-update-notice");
+        renderExtensionChangelogMarkdown(ui.extensionUpdateNotes, latest.notes || "更新内容の記載はありません", `v${latest.version} の更新内容`);
+        ui.extensionUpdateNotes.hidden = false;
+        ui.extensionUpdateNotice.hidden = false;
+        ui.extensionBoothButton.hidden = false;
+      } else if (comparison === 0) {
+        // Keep the currently selected category. A manual check from the
+        // extension tab should show "最新版" in that same tab.
+        ui.extensionUpdateBadge.textContent = "最新版";
+        ui.extensionUpdateBadge.className = "extension-update-badge good";
+      } else {
+        // Keep the extension category visible even if GitHub's changelog is behind.
+        ui.extensionUpdateBadge.textContent = "GitHub側が古い";
+        ui.extensionUpdateBadge.className = "extension-update-badge warn";
+      }
+      versionState.extensionChecked = true;
+    } catch (error) {
+      versionState.extensionUpdateAvailable = null;
+      ui.extensionLatestVersion.textContent = "取得できません";
+      ui.extensionUpdateBadge.textContent = "確認失敗";
+      ui.extensionUpdateBadge.className = "extension-update-badge bad";
+      if (showErrors) {
+        versionState.message = error.message || "拡張機能の更新確認に失敗しました";
+        versionState.messageKind = "error";
+        renderVersionState();
+      }
+    } finally {
+      versionState.extensionChecking = false;
+      ui.extensionUpdateCheckButton.disabled = false;
+      ui.extensionUpdateCheckButton.textContent = "拡張機能の更新を確認";
+    }
+  }
+
   function renderVersionState() {
     if (!ui) return;
     const setupNeeded = versionState.checked && (!versionState.ytInstalled || !versionState.denoInstalled);
@@ -844,7 +1495,7 @@
     ui.versionTriggerButton.classList.toggle(
       "has-update-notice",
       !versionState.checking && !versionState.stale &&
-        (versionState.ytUpdateAvailable === true || versionState.denoUpdateAvailable === true)
+        (versionState.ytUpdateAvailable === true || versionState.denoUpdateAvailable === true || versionState.extensionUpdateAvailable === true)
     );
     ui.ytVersionUi.checkButton.disabled = versionState.busy;
     ui.ytVersionUi.checkButton.textContent = versionState.checking ? "確認中です..." : "更新を確認";
@@ -1042,8 +1693,8 @@
     renderState();
   }
 
-  async function generateCurrentVideo(force = false) {
-    const videoUrl = currentVideoUrl();
+  async function generateCurrentVideo(force = false, requestedVideoUrl = "", requestedTitle = "", replaceOldDirectUrl = "") {
+    const videoUrl = requestedVideoUrl || currentVideoUrl();
     if (!videoUrl) {
       setStatus("YouTube動画を確認できません", "error", "通常のYouTube動画ページを開いてから再度お試しください");
       return;
@@ -1067,16 +1718,19 @@
     }
 
     try {
-      await migrateLegacySavedLinks();
-      const title = document.querySelector("ytd-watch-metadata h1 yt-formatted-string, h1 yt-formatted-string")?.textContent?.trim()
-        || document.title.replace(/\s*-\s*YouTube\s*$/, "").trim()
-        || videoUrl;
+      const title = requestedTitle || getCurrentVideoTitle(videoUrl) || videoUrl;
       const videoTitle = title.slice(0, 500);
       setStatus("生成中です...", "info", "yt-dlpでVRChat用の動画直リンクを取得しています");
       renderState();
       chrome.runtime.sendMessage({
         type: NATIVE_MESSAGE_TYPE,
-        payload: { action: NATIVE_ACTION, url: videoUrl, title: videoTitle, force }
+        payload: {
+          action: NATIVE_ACTION,
+          url: videoUrl,
+          title: videoTitle,
+          force,
+          ...(replaceOldDirectUrl ? { replaceDirectUrl: replaceOldDirectUrl } : {})
+        }
       }, async (response) => {
         const lastError = chrome.runtime.lastError;
         generationState.busy = false;
@@ -1090,6 +1744,33 @@
         generationState.expirySeconds = getExpirySeconds(response.directUrl);
         renderExpiryInfo();
         startExpiryTimer();
+
+        // The Native Messaging Host atomically replaces the old file record
+        // as part of generation. Mirror that replacement in extension storage.
+        if (replaceOldDirectUrl) {
+          try {
+            const current = await getHistorySettings();
+            const archive = (current.archive || []).filter((entry) => {
+              const url = entry?.directUrl || entry?.direct_url;
+              return url !== replaceOldDirectUrl && url !== response.directUrl;
+            });
+            archive.unshift({
+              id: response.directUrl,
+              videoUrl,
+              title: videoTitle,
+              directUrl: response.directUrl,
+              createdAtMs: Date.now(),
+              expiresAtMs: generationState.expirySeconds ? generationState.expirySeconds * 1000 : null
+            });
+            const hidden = new Set(current.hidden || []);
+            if (replaceOldDirectUrl !== response.directUrl) hidden.add(replaceOldDirectUrl);
+            hidden.delete(response.directUrl);
+            await saveHistory(archive.slice(0, current.limit || 20), [...hidden]);
+            await refreshSavedLinks();
+          } catch (error) {
+            console.warn("生成リンク履歴の置き換えに失敗しました", error);
+          }
+        }
         const copied = await copyText(response.directUrl);
         setStatus(
           response.cached ? "保存済みリンクを表示しました" : "生成しました！このリンクを動画プレイヤーの「LIVE(AVPro)」で再生してください",
@@ -1186,7 +1867,8 @@
       ui = createUI();
       host = ui.host;
       checkToolVersions();
-      migrateLegacySavedLinks().then(() => refreshSavedLinks());
+      checkExtensionUpdate(false);
+      refreshSavedLinks();
       if (savedLinksTimer === null) {
         savedLinksTimer = setInterval(() => refreshSavedLinks(), 15_000);
       }
