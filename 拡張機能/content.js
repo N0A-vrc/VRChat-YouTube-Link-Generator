@@ -16,6 +16,9 @@
   let activeVideoUrl = "";
   let expiryTimer = null;
   let savedLinksTimer = null;
+  let savedLinksRefreshPromise = null;
+  let savedLinksCache = null;
+  let savedLinksRenderKey = "";
   let savedLinksCategory = "valid";
   let generationState = {
     busy: false,
@@ -221,7 +224,26 @@
     ui.savedLinksPanel.hidden = !open;
     ui.savedLinksTriggerButton.setAttribute("aria-expanded", open ? "true" : "false");
     ui.host.classList.toggle("saved-links-panel-open", open);
-    if (open) refreshSavedLinks();
+    if (open) {
+      startSavedLinksPolling();
+      refreshSavedLinks().catch((error) => console.warn("保存済みリンクの読み込みに失敗しました", error));
+    } else {
+      stopSavedLinksPolling();
+    }
+  }
+
+  function startSavedLinksPolling() {
+    stopSavedLinksPolling();
+    savedLinksTimer = setInterval(() => {
+      if (ui && !ui.savedLinksPanel.hidden) {
+        refreshSavedLinks().catch((error) => console.warn("保存済みリンクの更新に失敗しました", error));
+      }
+    }, 30_000);
+  }
+
+  function stopSavedLinksPolling() {
+    if (savedLinksTimer !== null) clearInterval(savedLinksTimer);
+    savedLinksTimer = null;
   }
 
   async function migrateLegacySavedLinks() {
@@ -367,35 +389,46 @@
   }
 
   async function refreshSavedLinks() {
-    if (!ui) return;
+    if (!ui || ui.savedLinksPanel.hidden) return;
+    if (savedLinksRefreshPromise) return savedLinksRefreshPromise;
 
-    // Native Messaging TXT files are authoritative. The extension-local
-    // archive supplies metadata only and never restores records missing from TXT.
-    const settings = await getHistorySettings();
-    let nativeEntries = [];
-    let nativeExpiredEntries = [];
-    let nativeError = "";
-    const result = await sendNativeRequest({ action: "list_generated_links" });
-    if (result?.ok && Array.isArray(result.generatedLinks)) {
-      nativeEntries = result.generatedLinks;
-      nativeExpiredEntries = Array.isArray(result.expiredGeneratedLinks) ? result.expiredGeneratedLinks : [];
-    } else {
-      nativeError = result?.error || "連携プログラムから履歴を取得できませんでした";
+    const targetUi = ui;
+    const refreshTask = (async () => {
+      // Settings storage and Native Messaging can be read in parallel.
+      const [settings, result] = await Promise.all([
+        getHistorySettings(),
+        sendNativeRequest({ action: "list_generated_links" })
+      ]);
+      if (!ui || ui !== targetUi || ui.savedLinksPanel.hidden) return;
+
+      const nativeEntries = result?.ok && Array.isArray(result.generatedLinks) ? result.generatedLinks : [];
+      const nativeExpiredEntries = result?.ok && Array.isArray(result.expiredGeneratedLinks) ? result.expiredGeneratedLinks : [];
+      const nativeError = result?.ok ? "" : (result?.error || "連携プログラムから履歴を取得できませんでした");
+      savedLinksCache = { settings, nativeEntries, nativeExpiredEntries, nativeError };
+      renderSavedLinksFromCache();
+    })();
+
+    savedLinksRefreshPromise = refreshTask;
+    try {
+      return await refreshTask;
+    } finally {
+      if (savedLinksRefreshPromise === refreshTask) savedLinksRefreshPromise = null;
     }
+  }
 
+  function updateSavedLinksExpiryLabels() {
     if (!ui) return;
-    ui.savedLinksList.replaceChildren();
+    ui.savedLinksList.querySelectorAll(".saved-link-expiry[data-expires-at]").forEach((element) => {
+      element.textContent = formatSavedLinkExpiry(Number(element.dataset.expiresAt));
+    });
+  }
+
+  function renderSavedLinksFromCache() {
+    if (!ui || ui.savedLinksPanel.hidden || !savedLinksCache) return;
+    const { settings, nativeEntries, nativeExpiredEntries, nativeError } = savedLinksCache;
     const archivedEntries = Array.isArray(settings.archive) ? settings.archive : [];
-    if (nativeEntries.length === 0 && nativeExpiredEntries.length === 0 && nativeError) {
-      const error = document.createElement("div");
-      error.className = "saved-links-empty";
-      error.textContent = `${nativeError}\nTXTから履歴を読み込めませんでした`;
-      ui.savedLinksList.append(error);
-      return;
-    }
 
-    // generated-links.txt and expired-generated-links.txt are authoritative.
-    // Chrome storage may enrich matching records, but cannot resurrect records.
+    // TXT files are authoritative. Chrome storage enriches matching entries only.
     const archiveByUrl = new Map(archivedEntries.map((item) => [item?.directUrl || item?.direct_url || "", item]));
     const mergeNativeEntries = (sourceEntries) => {
       const mergedByUrl = new Map();
@@ -423,22 +456,48 @@
         .sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0))
         .slice(0, settings.limit || 20);
     };
+
     const validSaved = mergeNativeEntries(nativeEntries);
     const expiredSaved = mergeNativeEntries(nativeExpiredEntries);
     ui.validLinksTab.classList.toggle("active", savedLinksCategory === "valid");
     ui.expiredLinksTab.classList.toggle("active", savedLinksCategory === "expired");
     ui.validLinksTab.setAttribute("aria-selected", String(savedLinksCategory === "valid"));
     ui.expiredLinksTab.setAttribute("aria-selected", String(savedLinksCategory === "expired"));
-    const saved = savedLinksCategory === "expired" ? expiredSaved : validSaved;
     ui.historyLimitSelect.value = String(settings.limit || 20);
+
+    if (nativeEntries.length === 0 && nativeExpiredEntries.length === 0 && nativeError) {
+      const errorKey = JSON.stringify(["error", savedLinksCategory, settings.limit, nativeError]);
+      if (savedLinksRenderKey !== errorKey) {
+        const error = document.createElement("div");
+        error.className = "saved-links-empty";
+        error.textContent = `${nativeError}\nTXTから履歴を読み込めませんでした`;
+        ui.savedLinksList.replaceChildren(error);
+        savedLinksRenderKey = errorKey;
+      }
+      return;
+    }
+
+    const saved = savedLinksCategory === "expired" ? expiredSaved : validSaved;
+    const renderKey = JSON.stringify([
+      savedLinksCategory,
+      settings.limit,
+      saved.map((item) => [item.directUrl, item.videoUrl, item.title, item.createdAtMs, item.expiresAtMs])
+    ]);
+    if (renderKey === savedLinksRenderKey) {
+      updateSavedLinksExpiryLabels();
+      return;
+    }
+    savedLinksRenderKey = renderKey;
+
     if (saved.length === 0) {
       const empty = document.createElement("div");
       empty.className = "saved-links-empty";
       empty.textContent = savedLinksCategory === "expired" ? "期限切れのリンクはありません" : "有効なリンクはありません";
-      ui.savedLinksList.append(empty);
+      ui.savedLinksList.replaceChildren(empty);
       return;
     }
 
+    const fragment = document.createDocumentFragment();
     for (const item of saved) {
       const card = document.createElement("article");
       card.className = "saved-link-item";
@@ -470,7 +529,6 @@
       thumbnail.loading = "lazy";
       thumbnail.referrerPolicy = "no-referrer";
       thumbnail.addEventListener("error", () => { thumbnailWrap.hidden = true; }, { once: true });
-
       thumbnailWrap.append(thumbnail);
 
       const info = document.createElement("div");
@@ -480,6 +538,7 @@
       title.textContent = item.title || item.videoUrl || "YouTube動画";
       const expiry = document.createElement("div");
       expiry.className = "saved-link-expiry";
+      expiry.dataset.expiresAt = String(Number(item.expiresAtMs) || 0);
       expiry.textContent = formatSavedLinkExpiry(Number(item.expiresAtMs));
       info.append(title, expiry);
       row.append(thumbnailWrap, info);
@@ -496,8 +555,6 @@
         regenerate.disabled = true;
         regenerate.textContent = "再生成中...";
         try {
-          // Open the generator panel first. The Native Messaging Host replaces
-          // the old history record only after the new URL has been generated.
           setSavedLinksPanelOpen(false);
           setPanelOpen(true);
           ui.panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -515,7 +572,6 @@
       });
       actions.append(regenerate);
 
-      // The Native Messaging Host separates valid/expired TXT records. Use the selected list category.
       const expired = savedLinksCategory === "expired";
       const rightButton = document.createElement("button");
       rightButton.type = "button";
@@ -534,8 +590,9 @@
       });
       actions.append(rightButton);
       card.append(actions);
-      ui.savedLinksList.append(card);
+      fragment.append(card);
     }
+    ui.savedLinksList.replaceChildren(fragment);
   }
 
   function createUI() {
@@ -1211,11 +1268,11 @@
     savedLinksCloseButton.addEventListener("click", () => setSavedLinksPanelOpen(false));
     validLinksTab.addEventListener("click", () => {
       savedLinksCategory = "valid";
-      refreshSavedLinks();
+      renderSavedLinksFromCache();
     });
     expiredLinksTab.addEventListener("click", () => {
       savedLinksCategory = "expired";
-      refreshSavedLinks();
+      renderSavedLinksFromCache();
     });
     checkVersionsButton.addEventListener("click", () => checkToolVersions());
     ytVersionUi.checkButton.addEventListener("click", () => checkToolVersions("yt"));
@@ -1745,32 +1802,8 @@
         renderExpiryInfo();
         startExpiryTimer();
 
-        // The Native Messaging Host atomically replaces the old file record
-        // as part of generation. Mirror that replacement in extension storage.
-        if (replaceOldDirectUrl) {
-          try {
-            const current = await getHistorySettings();
-            const archive = (current.archive || []).filter((entry) => {
-              const url = entry?.directUrl || entry?.direct_url;
-              return url !== replaceOldDirectUrl && url !== response.directUrl;
-            });
-            archive.unshift({
-              id: response.directUrl,
-              videoUrl,
-              title: videoTitle,
-              directUrl: response.directUrl,
-              createdAtMs: Date.now(),
-              expiresAtMs: generationState.expirySeconds ? generationState.expirySeconds * 1000 : null
-            });
-            const hidden = new Set(current.hidden || []);
-            if (replaceOldDirectUrl !== response.directUrl) hidden.add(replaceOldDirectUrl);
-            hidden.delete(response.directUrl);
-            await saveHistory(archive.slice(0, current.limit || 20), [...hidden]);
-            await refreshSavedLinks();
-          } catch (error) {
-            console.warn("生成リンク履歴の置き換えに失敗しました", error);
-          }
-        }
+        // background.js archives the generated record and marks a replaced URL
+        // hidden before this callback runs, so no second storage write is needed.
         const copied = await copyText(response.directUrl);
         setStatus(
           response.cached ? "保存済みリンクを表示しました" : "生成しました！このリンクを動画プレイヤーの「LIVE(AVPro)」で再生してください",
@@ -1843,8 +1876,10 @@
     const currentHost = document.getElementById(HOST_ID);
     if (!videoUrl) {
       currentHost?.remove();
-      if (savedLinksTimer !== null) clearInterval(savedLinksTimer);
-      savedLinksTimer = null;
+      stopSavedLinksPolling();
+      savedLinksCache = null;
+      savedLinksRenderKey = "";
+      savedLinksRefreshPromise = null;
       host = null;
       ui = null;
       activeVideoUrl = "";
@@ -1868,10 +1903,10 @@
       host = ui.host;
       checkToolVersions();
       checkExtensionUpdate(false);
-      refreshSavedLinks();
-      if (savedLinksTimer === null) {
-        savedLinksTimer = setInterval(() => refreshSavedLinks(), 15_000);
-      }
+      savedLinksCache = null;
+      savedLinksRenderKey = "";
+      savedLinksRefreshPromise = null;
+      stopSavedLinksPolling();
     }
 
     const correctPosition = host.parentElement === placement.parent && host.nextSibling === placement.before;

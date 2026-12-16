@@ -9,7 +9,9 @@ let currentVideoUrl = "";
 let currentExpired = false;
 let expiryTimer = null;
 let generatedLinksTimer = null;
-let historyRefreshTimer = null;
+let generatedLinksRefreshPromise = null;
+let generatedLinksRefreshAgain = false;
+let generatedLinksRenderKey = "";
 let activeHistoryCategory = "valid";
 let generatedLinksByCategory = { valid: [], expired: [] };
 const state = {
@@ -25,6 +27,10 @@ const state = {
 const EXTENSION_CHANGELOG_URL = "https://raw.githubusercontent.com/N0A-vrc/VRChat-YouTube-Link-Generator/main/CHANGELOG.md";
 const EXTENSION_BOOTH_URL = "https://n0a-tools.booth.pm/items/9384757";
 let extensionUpdateAvailable = null;
+const HISTORY_EXPIRY_FORMATTER = new Intl.DateTimeFormat("ja-JP-u-ca-gregory", {
+  timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+});
 
 function compareVersions(a, b) {
   const aa = String(a).split(".").map((part) => Number.parseInt(part, 10) || 0);
@@ -686,10 +692,9 @@ async function migrateLegacySavedLinks() {
   await new Promise((resolve) => chrome.storage.local.remove(LEGACY_SAVED_LINKS_KEY, resolve));
 }
 
-async function mergeHistoryEntries(incoming) {
+function mergeHistoryEntries(incoming, settings) {
   // TXT is the sole source of truth. Local storage is metadata only and can
   // enrich matching TXT records, but cannot add or restore missing records.
-  const settings = await getHistorySettings();
   const metadataByUrl = new Map(settings.archive.map((raw) => {
     const entry = normalizeHistoryEntry(raw);
     return entry ? [entry.directUrl, entry] : ["", null];
@@ -709,46 +714,21 @@ async function mergeHistoryEntries(incoming) {
     .slice(0, settings.limit);
 }
 
-async function addHistoryEntry(entry) {
-  const normalized = normalizeHistoryEntry(entry);
-  if (!normalized) return;
-  const settings = await getHistorySettings();
-  const hidden = new Set(settings.hidden);
-  hidden.delete(normalized.directUrl);
-  const byUrl = new Map(settings.archive.map((item) => [item.directUrl, item]));
-  byUrl.set(normalized.directUrl, normalized);
-  const sorted = [...byUrl.values()].map(normalizeHistoryEntry).filter(Boolean)
-    .sort((a, b) => b.createdAtMs - a.createdAtMs);
-  const overflow = sorted.slice(settings.limit);
-  overflow.forEach((item) => hidden.add(item.directUrl));
-  await saveHistory(sorted.slice(0, settings.limit), [...hidden]);
-}
-
-async function replaceHistoryEntry(oldDirectUrl, entry) {
-  const normalized = normalizeHistoryEntry(entry);
-  if (!normalized) return;
-  const settings = await getHistorySettings();
-  const hidden = new Set(settings.hidden);
-  const byUrl = new Map();
-  for (const raw of settings.archive) {
-    const current = normalizeHistoryEntry(raw);
-    if (!current || current.directUrl === oldDirectUrl || current.directUrl === normalized.directUrl || hidden.has(current.directUrl)) continue;
-    byUrl.set(current.directUrl, current);
-  }
-  byUrl.set(normalized.directUrl, normalized);
-  if (oldDirectUrl && oldDirectUrl !== normalized.directUrl) hidden.add(oldDirectUrl);
-  hidden.delete(normalized.directUrl);
-  const sorted = [...byUrl.values()].sort((a, b) => b.createdAtMs - a.createdAtMs);
-  const overflow = sorted.slice(settings.limit);
-  overflow.forEach((item) => hidden.add(item.directUrl));
-  await saveHistory(sorted.slice(0, settings.limit), [...hidden]);
-}
 
 function renderGeneratedLinks(validEntries, expiredEntries = []) {
   generatedLinksByCategory = {
     valid: (Array.isArray(validEntries) ? validEntries : []).map(normalizeHistoryEntry).filter(Boolean),
     expired: (Array.isArray(expiredEntries) ? expiredEntries : []).map(normalizeHistoryEntry).filter(Boolean)
   };
+  const renderKey = JSON.stringify([
+    generatedLinksByCategory.valid.map((entry) => [entry.id, entry.directUrl, entry.videoUrl, entry.title, entry.createdAtMs, entry.expiresAtMs]),
+    generatedLinksByCategory.expired.map((entry) => [entry.id, entry.directUrl, entry.videoUrl, entry.title, entry.createdAtMs, entry.expiresAtMs])
+  ]);
+  if (renderKey === generatedLinksRenderKey) {
+    updateGeneratedLinkTimes();
+    return;
+  }
+  generatedLinksRenderKey = renderKey;
   renderActiveGeneratedLinks();
 }
 
@@ -767,16 +747,16 @@ function renderActiveGeneratedLinks() {
   const count = $("generatedLinksCount");
   const validEntries = generatedLinksByCategory[activeHistoryCategory] || [];
 
-  list.replaceChildren();
   count.textContent = `${validEntries.length}件`;
   if (validEntries.length === 0) {
     const empty = document.createElement("p");
     empty.className = "generated-links-empty";
     empty.textContent = activeHistoryCategory === "expired" ? "期限切れのリンクはありません" : "有効なリンクはありません";
-    list.appendChild(empty);
+    list.replaceChildren(empty);
     return;
   }
 
+  const fragment = document.createDocumentFragment();
   for (const entry of validEntries) {
     const item = document.createElement("div");
     item.className = "generated-link-item";
@@ -879,23 +859,21 @@ function renderActiveGeneratedLinks() {
     }
     content.appendChild(actions);
     item.append(thumbnail, content);
-    list.appendChild(item);
+    fragment.appendChild(item);
   }
+  list.replaceChildren(fragment);
   updateGeneratedLinkTimes();
   if (generatedLinksTimer === null) generatedLinksTimer = setInterval(updateGeneratedLinkTimes, 10_000);
 }
 
 function updateGeneratedLinkTimes() {
-  document.querySelectorAll(".generated-link-expiry").forEach((element) => {
+  $("generatedLinksList").querySelectorAll(".generated-link-expiry").forEach((element) => {
     const deadline = Number(element.dataset.expiresAt);
     if (!Number.isFinite(deadline) || deadline <= 0 || !Number.isFinite(new Date(deadline).getTime())) {
       element.textContent = "有効期限：取得できません";
       return;
     }
-    const parts = new Intl.DateTimeFormat("ja-JP-u-ca-gregory", {
-      timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", hourCycle: "h23"
-    }).formatToParts(new Date(deadline));
+    const parts = HISTORY_EXPIRY_FORMATTER.formatToParts(new Date(deadline));
     const datePart = (type) => parts.find((part) => part.type === type)?.value || "";
     const remainingSeconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
     const remainingMinutes = Math.ceil(remainingSeconds / 60);
@@ -945,21 +923,40 @@ function clearCurrentResult() {
 }
 
 async function refreshGeneratedLinks() {
-  const result = await sendNative({ action: "list_generated_links" });
-  const nativeEntries = result.ok && Array.isArray(result.generatedLinks) ? result.generatedLinks : [];
-  const nativeExpiredEntries = result.ok && Array.isArray(result.expiredGeneratedLinks) ? result.expiredGeneratedLinks : [];
-  const entries = await mergeHistoryEntries(nativeEntries);
-  const expiredEntries = await mergeHistoryEntries(nativeExpiredEntries);
-  renderGeneratedLinks(entries, expiredEntries);
-  if (!currentDirectUrl && entries.length > 0) {
-    const latest = entries[0];
-    currentDirectUrl = latest.directUrl;
-    currentVideoUrl = latest.videoUrl || "";
-    $("resultState").textContent = "保存済み";
-    showExpiryInfo(currentDirectUrl);
-    if (currentExpired) $("resultState").textContent = "期限切れ";
+  if (generatedLinksRefreshPromise) {
+    generatedLinksRefreshAgain = true;
+    return generatedLinksRefreshPromise;
   }
-  return entries;
+
+  const refreshTask = (async () => {
+    // Load storage settings and Native Messaging history concurrently.
+    const [result, settings] = await Promise.all([
+      sendNative({ action: "list_generated_links" }),
+      getHistorySettings()
+    ]);
+    const nativeEntries = result?.ok && Array.isArray(result.generatedLinks) ? result.generatedLinks : [];
+    const nativeExpiredEntries = result?.ok && Array.isArray(result.expiredGeneratedLinks) ? result.expiredGeneratedLinks : [];
+    const entries = mergeHistoryEntries(nativeEntries, settings);
+    const expiredEntries = mergeHistoryEntries(nativeExpiredEntries, settings);
+    $("historyLimitSelect").value = String(settings.limit);
+    renderGeneratedLinks(entries, expiredEntries);
+    // 履歴の先頭を「生成されたVRChat用リンク」に自動表示しない。
+    // 結果欄は、このポップアップで生成・再利用したリンクだけを表示する。
+    return entries;
+  })();
+
+  generatedLinksRefreshPromise = refreshTask;
+  try {
+    const entries = await refreshTask;
+    if (generatedLinksRefreshAgain) {
+      generatedLinksRefreshAgain = false;
+      generatedLinksRefreshPromise = null;
+      return await refreshGeneratedLinks();
+    }
+    return entries;
+  } finally {
+    if (generatedLinksRefreshPromise === refreshTask) generatedLinksRefreshPromise = null;
+  }
 }
 
 async function updateHistoryLimit(value) {
@@ -999,19 +996,8 @@ async function generateLink(value, force = false, replaceOldDirectUrl = "") {
   if (result.ok && result.directUrl) {
     currentDirectUrl = result.directUrl;
     currentVideoUrl = url;
-    const generatedEntry = {
-      id: result.directUrl,
-      videoUrl: url,
-      title: title.slice(0, 500),
-      directUrl: result.directUrl,
-      createdAtMs: Date.now(),
-      expiresAtMs: getExpiryMs(result.directUrl)
-    };
-    if (replaceOldDirectUrl) {
-      await replaceHistoryEntry(replaceOldDirectUrl, generatedEntry);
-    } else {
-      await addHistoryEntry(generatedEntry);
-    }
+    // background.js archives the generated entry (and any replaced URL) before
+    // the Native Messaging response reaches this popup. Avoid writing it twice.
     await refreshGeneratedLinks();
     showExpiryInfo(result.directUrl);
     const copied = await copyTextAutomatically(result.directUrl);
@@ -1019,9 +1005,13 @@ async function generateLink(value, force = false, replaceOldDirectUrl = "") {
     $("resultState").textContent = currentExpired ? "期限切れ" : result.cached ? "キャッシュ再利用" : copied ? "生成完了・自動コピー済み" : "生成完了";
     updateResultActions();
     updateInstalledVersionLabels(result);
-    const copyNote = copied ? "\n生成したリンクをクリップボードに自動コピーしました"
-      : "\n自動コピーできませんでした。右側のボタンからコピーしてください";
-    showMessage(`${result.cached ? "保存済みリンクを表示しました" : "生成しました！このリンクを動画プレイヤーの「LIVE(AVPro)」で再生してください"}${copyNote}`, "success");
+    if (result.cached && copied) {
+      showMessage("保存済みのリンクをコピーしました", "success");
+    } else {
+      const copyNote = copied ? "\n生成したリンクをクリップボードに自動コピーしました"
+        : "\n自動コピーできませんでした。右側のボタンからコピーしてください";
+      showMessage(`${result.cached ? "保存済みリンクを表示しました" : "生成しました！このリンクを動画プレイヤーの「LIVE(AVPro)」で再生してください"}${copyNote}`, "success");
+    }
   } else {
     clearCurrentResult();
     $("resultState").textContent = "生成失敗";
@@ -1050,12 +1040,7 @@ $("expiredLinksTab").addEventListener("click", () => selectHistoryCategory("expi
   refreshUpdateButtons();
   const settings = await getHistorySettings();
   $("historyLimitSelect").value = String(settings.limit);
-  await refreshGeneratedLinks();
-  if (historyRefreshTimer === null) {
-    historyRefreshTimer = setInterval(() => {
-      refreshGeneratedLinks().catch((error) => console.warn("履歴の定期更新に失敗しました", error));
-    }, 15_000);
-  }
+  await refreshGeneratedLinks(settings);
   const url = await getActiveYoutubeUrl();
   if (url) $("videoUrl").value = url;
   updateResultActions();

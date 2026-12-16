@@ -230,7 +230,7 @@ fn entry_expiry_ms(entry: &GeneratedLinkEntry) -> Option<u64> {
 /// Move expired records out of generated-links.txt and into the dedicated
 /// expired-generated-links.txt file. Write the destination first so a failure
 /// cannot lose a record; repeated runs de-duplicate by direct URL.
-fn migrate_expired_generated_links() -> Result<(), String> {
+fn migrate_expired_generated_links() -> Result<(Vec<GeneratedLinkEntry>, Vec<GeneratedLinkEntry>), String> {
     let mut active = read_generated_links()?;
     let mut expired = read_expired_generated_links()?;
     let now_ms = SystemTime::now()
@@ -273,7 +273,9 @@ fn migrate_expired_generated_links() -> Result<(), String> {
     if active_changed {
         write_generated_links(&still_active)?;
     }
-    Ok(())
+    // Return the already-loaded snapshot so list requests do not read both
+    // history files a second time.
+    Ok((still_active, expired))
 }
 
 fn delete_generated_link(target: &str) -> Result<(), String> {
@@ -1281,17 +1283,27 @@ fn resolve_video_title(url: &str, requested_title: Option<&str>, deno_path: &Pat
 }
 
 fn handle(request: Request) -> HostResponse {
-    if matches!(request.action.as_str(), "list_generated_links" | "delete_generated_link" | "import_generated_links" | "generate") {
-        if let Err(error) = migrate_expired_generated_links() {
-            return HostResponse::error(error);
+    // A history list request uses the files loaded during expiry migration.
+    // Other write/generation actions still migrate first, then continue with
+    // their normal operation.
+    let history_snapshot = if request.action == "list_generated_links" {
+        match migrate_expired_generated_links() {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) => return HostResponse::error(error),
         }
-    }
+    } else {
+        if matches!(request.action.as_str(), "delete_generated_link" | "import_generated_links" | "generate") {
+            if let Err(error) = migrate_expired_generated_links() {
+                return HostResponse::error(error);
+            }
+        }
+        None
+    };
     let result: Result<HostResponse, String> = match request.action.as_str() {
         "check_updates" => get_status(),
-        "list_generated_links" => (|| {
-            let entries = read_generated_links()?;
-            let expired_entries = read_expired_generated_links()?;
-            Ok(HostResponse {
+        "list_generated_links" => {
+            if let Some((entries, expired_entries)) = history_snapshot {
+                Ok(HostResponse {
                 ok: true,
                 error: None,
                 installed_version: None,
@@ -1308,8 +1320,11 @@ fn handle(request: Request) -> HostResponse {
                 cached: None,
                 generated_links: Some(entries),
                 expired_generated_links: Some(expired_entries),
-            })
-        })(),
+                })
+            } else {
+                Err("履歴を読み込めませんでした".to_string())
+            }
+        },
         "delete_generated_link" => (|| {
             let target = request.direct_url.as_deref().ok_or_else(|| "削除対象のリンクが指定されていません".to_string())?;
             delete_generated_link(target)?;

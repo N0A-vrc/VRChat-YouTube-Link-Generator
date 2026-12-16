@@ -65,23 +65,20 @@ function enqueueNative(payload) {
 }
 
 function archiveGeneratedLink(payload, response) {
-  if (!response?.ok || !chrome.storage?.local) return Promise.resolve();
-  const incoming = [];
-  if (payload.action === "generate" && response.directUrl) {
-    incoming.push({
-      id: response.directUrl,
-      videoUrl: payload.url || "",
-      title: String(payload.title || payload.url || "YouTube動画").slice(0, 500),
-      directUrl: response.directUrl,
-      createdAtMs: Date.now(),
-      expiresAtMs: null
-    });
-  } else if (payload.action === "list_generated_links" && (Array.isArray(response.generatedLinks) || Array.isArray(response.expiredGeneratedLinks))) {
-    if (Array.isArray(response.generatedLinks)) incoming.push(...response.generatedLinks);
-    if (Array.isArray(response.expiredGeneratedLinks)) incoming.push(...response.expiredGeneratedLinks);
-  } else {
+  // History reads are read-only: generated-links.txt already contains the
+  // complete records, so copying the same list into chrome.storage on every
+  // refresh only adds latency and unnecessary disk writes.
+  if (payload.action !== "generate" || !response?.ok || !response.directUrl || !chrome.storage?.local) {
     return Promise.resolve();
   }
+  const incoming = [{
+    id: response.directUrl,
+    videoUrl: payload.url || "",
+    title: String(payload.title || payload.url || "YouTube動画").slice(0, 500),
+    directUrl: response.directUrl,
+    createdAtMs: Date.now(),
+    expiresAtMs: null
+  }];
 
   const normalized = incoming.filter((entry) => {
     try {
@@ -113,8 +110,13 @@ function archiveGeneratedLink(payload, response) {
       for (const item of Array.isArray(data?.[HISTORY_ARCHIVE_KEY]) ? data[HISTORY_ARCHIVE_KEY] : []) {
         if (item?.directUrl && !hidden.has(item.directUrl)) byUrl.set(item.directUrl, item);
       }
+      const replacedUrl = typeof payload.replaceDirectUrl === "string" ? payload.replaceDirectUrl : "";
+      if (replacedUrl && replacedUrl !== normalized[0].directUrl) {
+        byUrl.delete(replacedUrl);
+        hidden.add(replacedUrl);
+      }
       for (const entry of normalized) {
-        if (payload.action === "generate") hidden.delete(entry.directUrl);
+        hidden.delete(entry.directUrl);
         if (!hidden.has(entry.directUrl)) byUrl.set(entry.directUrl, entry);
       }
       const sorted = [...byUrl.values()].sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0));
